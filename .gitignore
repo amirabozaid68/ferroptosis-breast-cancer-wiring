@@ -1,0 +1,16 @@
+GSE96058/
+GSE25066/
+METABRIC/
+
+.RData
+.Rhistory
+.RDataTmp*
+*.csv
+*.txt
+*.xlsx
+*.rds
+*.RData
+
+results/
+figures/
+outputs/

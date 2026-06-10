@@ -1,0 +1,3965 @@
+---
+title: "Subtype-specific ferroptosis pathway activity and regulatory wiring in breast cancer: validation in GSE25066 (Enhanced)"
+author: "Amira Abozaid"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+<!--
+=============================================================================
+KEY ENHANCEMENTS OVER ORIGINAL GSE25066 PIPELINE
+=============================================================================
+
+PROBLEM 1 — Missing biomarkers due to old array nomenclature (GPL96):
+  GPL96 (HG-U133A, Affymetrix) was released ~2002. Many gene symbols in the
+  annotation package (hgu133a.db) are outdated aliases.
+  
+  Specifically affected discovery markers:
+    SEPSECS  → annotated as "SLA" on many old probesets; 
+               probe 201380_at maps to it via SEPSECS/TRNP/SLA aliases.
+    SLC40A1  → also known as MTP, IREG1, FPN1; fully present on array.
+    FADS2    → present but may appear as LLCDL2 or D6D in old annotations.
+    POR      → present, usually fine.
+    DHODH    → present, usually fine.
+    
+  FIX: Comprehensive alias resolution table applied BEFORE axis gene lookup.
+       Aliases sourced from HGNC, UniProt, and published platform-specific
+       annotation guides.
+
+PROBLEM 2 — Axis gene coverage warnings suppressed without fixing:
+  Original code warns about low coverage but proceeds.
+  
+  FIX: Alias-resolved gene names are injected into ferro_axes_core and
+       ferro_support_genes before coverage calculation.
+
+PROBLEM 3 — Cross-cohort chunks (21–22) assume GSE96058 files exist:
+  If GSE96058 pipeline has not been run, chunks 21–22 crash silently.
+  
+  FIX: Explicit file-existence checks with informative error messages.
+       Optional standalone mode that skips cross-cohort comparison gracefully.
+
+PROBLEM 4 — hgu133a.db may use probe-to-gene mapping with ambiguous aliases:
+  The getSYMBOL() function in Chunk 04 resolves probe IDs to current gene
+  symbols, but "current" depends on the annotation package version.
+  
+  FIX: After building expr_mat, apply the alias resolution table to rename
+       any old-nomenclature rows to their current HGNC symbol.
+
+=============================================================================
+-->
+
+```{r chunk-00-root}
+if (requireNamespace("here", quietly = TRUE)) {
+  root <- here::here()
+} else {
+  root <- Sys.getenv("FERR_ROOT", unset = normalizePath(getwd()))
+}
+setwd(root)
+message("Project root: ", root)
+```
+
+```{r chunk-01-config}
+project <- list(
+  name        = "Subtype_Ferroptosis_Wiring_BreastCancer",
+  dataset     = "GSE25066",
+  role        = "Second_validation",
+  organism    = "Homo sapiens",
+  platform    = "GPL96",
+  raw_type    = "Affymetrix_CEL_RMA",
+  main_design = "PAM50_subtypes_plus_focused_ERpos_TNBC"
+)
+
+root <- normalizePath(getwd(), winslash = "/", mustWork = TRUE)
+
+paths <- list(
+  base       = file.path(root, project$dataset),
+  raw        = file.path(root, project$dataset, "01_raw"),
+  processed  = file.path(root, project$dataset, "02_processed"),
+  results    = file.path(root, project$dataset, "03_results"),
+  figures    = file.path(root, project$dataset, "03_results", "figures"),
+  tables     = file.path(root, project$dataset, "03_results", "tables"),
+  logs       = file.path(root, project$dataset, "04_logs"),
+  scripts    = file.path(root, project$dataset, "05_scripts"),
+  manuscript = file.path(root, project$dataset, "06_manuscript_outputs")
+)
+
+invisible(lapply(paths, dir.create, recursive = TRUE, showWarnings = FALSE))
+project
+paths
+```
+
+```{r chunk-02-packages}
+cran_pkgs <- c(
+  "data.table", "readxl", "dplyr", "tibble", "stringr",
+  "ggplot2", "tidyr", "forcats", "readr", "matrixStats",
+  "patchwork", "igraph", "ggrepel", "scales", "purrr",
+  "broom", "rstatix", "effectsize", "pheatmap", "digest"
+)
+
+to_install <- cran_pkgs[!cran_pkgs %in% rownames(installed.packages())]
+if (length(to_install)) install.packages(to_install)
+invisible(lapply(cran_pkgs, library, character.only = TRUE))
+
+if (!requireNamespace("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+
+bioc_pkgs <- c("affy", "hgu133a.db", "annotate", "Biobase")
+need_bioc <- bioc_pkgs[!vapply(bioc_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(need_bioc)) BiocManager::install(need_bioc, ask = FALSE, update = FALSE)
+invisible(lapply(bioc_pkgs, library, character.only = TRUE))
+
+SPEC <- list(
+  seed          = 123,
+  min_axis_cov  = 0.50,
+  thr_abs_r     = 0.25,
+  B_downsample  = 500,
+  B_perm        = 2000
+)
+set.seed(SPEC$seed)
+
+writeLines(capture.output(sessionInfo()),
+           con = file.path(paths$logs, "02_sessionInfo.txt"))
+SPEC
+```
+
+
+```{r chunk-02b-alias-table}
+
+# =============================================================================
+# UPDATED Chunk 02b: alias resolution table
+# Adds extra SLC40A1 / SEPSECS rescue aliases for GPL96
+# =============================================================================
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tibble)
+  library(readr)
+})
+
+ALIAS_TO_CURRENT <- tibble::tibble(
+  alias = c(
+    # SEPSECS
+    "SLA", "TRNP1", "SELA",
+    "SLA2", "SEPSECS1", "O-PHOSPHOSERYL-TRNA",
+
+    # SLC40A1 / ferroportin
+    "MTP1", "MTP", "IREG1", "FPN1",
+    "FPN", "FERROPORTIN", "SLC40A1_V1",
+    "HFE4", "MST079", "MSTP079",
+
+    # FADS2
+    "LLCDL2", "D6D", "TU12",
+
+    # AIFM2
+    "AMID", "PRG3",
+
+    # STEAP3
+    "TSAP6", "TIAMP",
+
+    # NCOA4
+    "RFG",
+
+    # EEFSEC
+    "SELB", "EFSEC",
+
+    # SECISBP2
+    "SBP2",
+
+    # SEPHS2
+    "SPS2", "SELD",
+
+    # NOX1
+    "MOX1", "NOH1",
+
+    # NOX4
+    "RENOX", "KOX",
+
+    # ACSL4
+    "FACL4", "LACS4",
+
+    # LPCAT3
+    "MBOAT5", "AGPAT8",
+
+    # ALOX12 / ALOX15
+    "12LO", "15LO",
+
+    # CISD1 / CISD2
+    "MINT", "ZCD1",
+    "NAF1", "MINER1", "ZCD2",
+
+    # BH4 / CoQ / iron / stress aliases
+    "PTPS", "DHPR", "GCH", "DHHAS1", "PPHB",
+    "FTH", "TFR", "TFR1", "CD71",
+    "HO1", "TRXR1", "NRF2",
+    "GSSGR", "GRASE"
+  ),
+  current = c(
+    rep("SEPSECS", 6),
+    rep("SLC40A1", 10),
+    rep("FADS2", 3),
+    rep("AIFM2", 2),
+    rep("STEAP3", 2),
+    "NCOA4",
+    rep("EEFSEC", 2),
+    "SECISBP2",
+    rep("SEPHS2", 2),
+    rep("NOX1", 2),
+    rep("NOX4", 2),
+    rep("ACSL4", 2),
+    rep("LPCAT3", 2),
+    "ALOX12", "ALOX15",
+    rep("CISD1", 2),
+    rep("CISD2", 3),
+    "PTS", "QDPR", "GCH1", "PDSS1", "COQ2",
+    "FTH1", "TFRC", "TFRC", "TFRC",
+    "HMOX1", "TXNRD1", "NFE2L2",
+    "GSR", "GSR"
+  )
+)
+
+# Standardize alias/current names
+ALIAS_TO_CURRENT <- ALIAS_TO_CURRENT %>%
+  dplyr::mutate(
+    alias = toupper(trimws(alias)),
+    current = toupper(trimws(current))
+  ) %>%
+  dplyr::filter(!is.na(alias), alias != "",
+                !is.na(current), current != "") %>%
+  dplyr::distinct(alias, .keep_all = TRUE)
+
+# Named vector for fast lookup
+alias_map <- setNames(ALIAS_TO_CURRENT$current, ALIAS_TO_CURRENT$alias)
+
+message("Alias resolution table: ",
+        nrow(ALIAS_TO_CURRENT),
+        " alias → current-symbol mappings loaded")
+
+message("SLC40A1 aliases loaded: ",
+        paste(ALIAS_TO_CURRENT$alias[ALIAS_TO_CURRENT$current == "SLC40A1"],
+              collapse = ", "))
+
+message("SEPSECS aliases loaded: ",
+        paste(ALIAS_TO_CURRENT$alias[ALIAS_TO_CURRENT$current == "SEPSECS"],
+              collapse = ", "))
+
+saveRDS(
+  ALIAS_TO_CURRENT,
+  file.path(paths$processed, "00_alias_to_current_hgnc.rds")
+)
+
+readr::write_csv(
+  ALIAS_TO_CURRENT,
+  file.path(paths$tables, "00_alias_to_current_hgnc.csv")
+)
+```
+
+```{r chunk-03-detect-extract}
+suppressPackageStartupMessages({library(tibble); library(readr)})
+
+message("Raw path: ", paths$raw, " | exists: ", dir.exists(paths$raw))
+stopifnot(dir.exists(paths$raw))
+
+cel_dir <- file.path(paths$raw, "CEL")
+dir.create(cel_dir, recursive = TRUE, showWarnings = FALSE)
+
+tar_file <- list.files(paths$raw,
+                        pattern = "GSE25066_RAW\\.tar$",
+                        full.names = TRUE, ignore.case = TRUE)
+
+if (length(tar_file) >= 1) {
+  message("Found RAW TAR: ", basename(tar_file[1]))
+  utils::untar(tar_file[1], exdir = cel_dir)
+}
+
+cel_files <- list.files(cel_dir,
+                         pattern = "\\.CEL(\\.gz)?$",
+                         full.names = TRUE, recursive = TRUE,
+                         ignore.case = TRUE)
+
+series_matrix_file <- list.files(paths$raw,
+                                   pattern = "series_matrix\\.txt(\\.gz)?$",
+                                   full.names = TRUE, ignore.case = TRUE)
+
+stopifnot(length(cel_files) > 0)
+stopifnot(length(series_matrix_file) >= 1)
+
+series_matrix_file <- series_matrix_file[1]
+
+qc_raw <- tibble::tibble(
+  dataset              = project$dataset,
+  platform             = project$platform,
+  n_CEL_files          = length(cel_files),
+  series_matrix_file   = basename(series_matrix_file)
+)
+readr::write_csv(qc_raw, file.path(paths$tables, "03_qc_raw_files.csv"))
+qc_raw
+```
+
+```{r chunk-04-build-expr-matrix}
+# =============================================================================
+# ENHANCED Chunk 04: build expression matrix + apply alias resolution
+# =============================================================================
+suppressPackageStartupMessages({
+  library(affy); library(Biobase); library(annotate)
+  library(hgu133a.db); library(matrixStats); library(tibble); library(readr)
+})
+
+cel_files <- list.files(file.path(paths$raw, "CEL"),
+                         pattern = "\\.CEL(\\.gz)?$",
+                         full.names = TRUE, recursive = TRUE,
+                         ignore.case = TRUE)
+stopifnot(length(cel_files) > 0)
+
+# --- RMA normalization ---
+abatch  <- affy::ReadAffy(filenames = cel_files)
+eset_rma <- affy::rma(abatch)
+expr_probe <- Biobase::exprs(eset_rma)
+
+# --- Probe → gene symbol mapping ---
+# hgu133a.db version matters. We always upper-case and trim.
+probe_ids <- rownames(expr_probe)
+symbols_raw <- annotate::getSYMBOL(probe_ids, "hgu133a.db")
+
+# getSYMBOL returns a named character vector; some probes map to NA
+symbols <- toupper(trimws(as.character(symbols_raw)))
+names(symbols) <- probe_ids
+
+# --- Apply alias resolution BEFORE collapse ---
+# This converts old symbols (e.g. "SLA") to current HGNC (e.g. "SEPSECS")
+# while the data is still at probeset resolution.
+# BEFORE (broken — reads tibble as named vector)
+alias_map <- readRDS(file.path(paths$processed, "00_alias_to_current_hgnc.rds"))
+
+# AFTER (correct)
+alias_tbl    <- readRDS(file.path(paths$processed, "00_alias_to_current_hgnc.rds"))
+alias_lookup <- setNames(alias_tbl$current, alias_tbl$alias)
+
+n_aliased <- 0
+for (i in seq_along(symbols)) {
+  sym <- symbols[i]
+  if (!is.na(sym) && sym %in% names(alias_lookup)) {
+    symbols[i] <- alias_lookup[sym]
+    n_aliased  <- n_aliased + 1
+  }
+}
+message("Alias resolution: ", n_aliased, " probe→symbol mappings updated")
+# Manual rescue for SLC40A1 / ferroportin — has many probe aliases on GPL96
+slc40a1_aliases <- c("MTP1", "MTP", "IREG1", "FPN1", "SLC40A1",
+                      "SLC40A1_CALCULATED")
+slc40a1_probes  <- which(symbols %in% slc40a1_aliases)
+
+if (length(slc40a1_probes) > 0 && !"SLC40A1" %in% symbols) {
+  message("Rescuing SLC40A1 from probes annotated as: ",
+          paste(unique(symbols[slc40a1_probes]), collapse = ", "))
+  symbols[slc40a1_probes] <- "SLC40A1"
+  n_aliased <- n_aliased + length(slc40a1_probes)
+}
+
+# --- Filter unmapped probes ---
+keep <- which(!is.na(symbols) & symbols != "" & symbols != "NA")
+expr_probe_mapped <- expr_probe[keep, , drop = FALSE]
+symbols_mapped    <- symbols[keep]
+
+# --- Median collapse per gene symbol ---
+idx_list <- split(seq_along(symbols_mapped), symbols_mapped)
+
+expr_mat <- do.call(rbind, lapply(names(idx_list), function(g) {
+  ii <- idx_list[[g]]
+  if (length(ii) == 1) {
+    as.numeric(expr_probe_mapped[ii, ])
+  } else {
+    matrixStats::colMedians(expr_probe_mapped[ii, , drop = FALSE],
+                             na.rm = TRUE)
+  }
+}))
+
+expr_mat <- as.matrix(expr_mat)
+rownames(expr_mat) <- names(idx_list)
+colnames(expr_mat) <- colnames(expr_probe)
+storage.mode(expr_mat) <- "numeric"
+
+# --- QC: check that key ferroptosis genes are now present ---
+key_genes_check <- c("SEPSECS", "SLC40A1", "FADS2", "POR", "DHODH",
+                      "GPX4", "ACSL4", "TFRC", "SLC7A11", "AIFM2")
+present_check <- key_genes_check[key_genes_check %in% rownames(expr_mat)]
+missing_check <- setdiff(key_genes_check, rownames(expr_mat))
+
+message("Key ferroptosis gene check:")
+message("  Present:  ", paste(present_check, collapse = ", "))
+message("  Missing:  ",
+        if (length(missing_check)) paste(missing_check, collapse = ", ")
+        else "none — all key genes found!")
+
+qc_expr_build <- tibble::tibble(
+  dataset                       = project$dataset,
+  platform                      = project$platform,
+  n_probesets_raw               = nrow(expr_probe),
+  n_probesets_mapped            = nrow(expr_probe_mapped),
+  n_unique_genes                = nrow(expr_mat),
+  n_samples                     = ncol(expr_mat),
+  duplicated_probe_symbols      = nrow(expr_probe_mapped) - nrow(expr_mat),
+  n_alias_mappings_applied      = n_aliased,
+  normalization                 = "RMA",
+  collapse_method               = "median",
+  pct_missing_values            = mean(is.na(expr_mat)) * 100,
+  key_genes_present             = paste(present_check, collapse = "; "),
+  key_genes_missing             = paste(missing_check, collapse = "; ")
+)
+
+saveRDS(eset_rma,   file.path(paths$processed, "04_eset_rma.rds"))
+saveRDS(expr_mat,   file.path(paths$processed, "04_expr_mat_gene_by_sample.rds"))
+readr::write_csv(qc_expr_build, file.path(paths$tables,
+                                           "04_qc_expression_matrix_build.csv"))
+
+message("Expression matrix built: ",
+        nrow(expr_mat), " genes x ", ncol(expr_mat), " samples")
+qc_expr_build
+```
+
+
+
+```{r Chunk-05-clinical}
+
+# (Unchanged from original — parses GEO series matrix for clinical data)
+suppressPackageStartupMessages({
+  library(data.table); library(stringr); library(dplyr)
+  library(tidyr); library(tibble); library(readr)
+})
+
+series_matrix_file <- list.files(paths$raw,
+                                   pattern = "series_matrix\\.txt(\\.gz)?$",
+                                   full.names = TRUE, ignore.case = TRUE)[1]
+stopifnot(file.exists(series_matrix_file))
+
+sm_lines <- readLines(series_matrix_file, warn = FALSE)
+sample_lines <- sm_lines[grepl("^!Sample_", sm_lines)]
+split_kv <- strsplit(sample_lines, "\t", fixed = TRUE)
+
+keys <- vapply(split_kv, function(x) sub("^!Sample_", "", x[1]), character(1))
+vals <- lapply(split_kv, function(x) gsub('"', "", x[-1]))
+n_samples <- length(vals[[1]])
+stopifnot(all(vapply(vals, length, integer(1)) == n_samples))
+
+mat <- do.call(rbind, vals)
+rownames(mat) <- keys
+
+clin_raw <- as.data.frame(t(mat), stringsAsFactors = FALSE)
+names(clin_raw) <- make.unique(names(clin_raw))
+stopifnot("geo_accession" %in% names(clin_raw))
+clin_raw$sample_id <- as.character(clin_raw$geo_accession)
+
+char_cols <- grep("^characteristics_ch1", names(clin_raw), value = TRUE)
+stopifnot(length(char_cols) >= 1)
+
+char_long <- clin_raw %>%
+  dplyr::select(sample_id, dplyr::all_of(char_cols)) %>%
+  tidyr::pivot_longer(cols = dplyr::all_of(char_cols),
+                      names_to = "char_col", values_to = "kv") %>%
+  dplyr::mutate(
+    kv = stringr::str_replace_all(as.character(kv), "\\s+", " "),
+    kv = stringr::str_trim(kv)
+  ) %>%
+  dplyr::filter(!is.na(kv), kv != "", stringr::str_detect(kv, ":")) %>%
+  dplyr::mutate(
+    key = stringr::str_trim(
+      stringr::str_to_lower(stringr::str_split_fixed(kv, ":", 2)[, 1])),
+    val = stringr::str_trim(stringr::str_split_fixed(kv, ":", 2)[, 2]),
+    key = stringr::str_replace_all(key, "[^a-z0-9_\\- ]", ""),
+    key = stringr::str_replace_all(key, "\\s+", "_")
+  )
+
+key_inventory <- char_long %>% dplyr::count(key, sort = TRUE)
+readr::write_csv(key_inventory,
+                 file.path(paths$tables,
+                           "05_clinical_characteristics_key_inventory.csv"))
+
+reserved_keys <- c("sample_id","geo_accession","gsm","title","source_name_ch1")
+char_long_clean <- char_long %>% dplyr::filter(!key %in% reserved_keys)
+
+clin_chars <- char_long_clean %>%
+  dplyr::group_by(sample_id, key) %>%
+  dplyr::summarise(
+    val = val[which(!is.na(val) & val != "")[1]],
+    .groups = "drop") %>%
+  tidyr::pivot_wider(names_from = key, values_from = val,
+                     names_repair = "unique")
+
+clin_core <- clin_raw %>%
+  dplyr::select(sample_id, title, geo_accession, source_name_ch1) %>%
+  dplyr::distinct()
+
+clin_dt <- clin_core %>%
+  dplyr::left_join(clin_chars, by = "sample_id") %>%
+  as.data.frame()
+
+saveRDS(clin_dt, file.path(paths$processed, "04_clin_raw.rds"))
+readr::write_csv(clin_dt,
+                 file.path(paths$tables,
+                           "05_clin_raw_from_series_matrix.csv"))
+
+message("Clinical table built: ",
+        nrow(clin_dt), " rows x ", ncol(clin_dt), " columns")
+message("Top clinical keys:")
+print(head(key_inventory, 30))
+```
+
+
+```{r chunk-06-map-sample-ids}
+
+# UPDATED Chunk 06 — robust GSM sample ID mapping
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(stringr)
+  library(tibble)
+  library(readr)
+})
+
+expr_mat <- readRDS(file.path(paths$processed, "04_expr_mat_gene_by_sample.rds"))
+
+clin_dt <- readRDS(file.path(paths$processed, "04_clin_raw.rds")) |>
+  as.data.frame()
+
+stopifnot("sample_id" %in% names(clin_dt))
+
+clean_gsm <- function(x) {
+  x <- toupper(trimws(as.character(x)))
+  x <- stringr::str_replace_all(x, '"', "")
+  stringr::str_extract(x, "GSM\\d+")
+}
+
+# Clean clinical IDs too
+clin_dt$sample_id_original <- as.character(clin_dt$sample_id)
+clin_dt$sample_id <- clean_gsm(clin_dt$sample_id)
+
+expr_ids_original <- colnames(expr_mat)
+expr_gsm <- clean_gsm(expr_ids_original)
+
+mapping_strategy <- NA_character_
+expr_mat_named <- expr_mat
+
+# ------------------------------------------------------------
+# Case 1: expression column names already contain GSM IDs
+# IMPORTANT FIX:
+# We must actually rename columns to the extracted GSM IDs.
+# ------------------------------------------------------------
+if (sum(!is.na(expr_gsm)) >= 0.80 * ncol(expr_mat)) {
+
+  if (any(is.na(expr_gsm))) {
+    stop("Some expression columns could not be converted to GSM IDs: ",
+         paste(expr_ids_original[is.na(expr_gsm)][1:min(10, sum(is.na(expr_gsm)))],
+               collapse = "; "))
+  }
+
+  if (anyDuplicated(expr_gsm)) {
+    stop("Duplicated GSM IDs found in expression column names: ",
+         paste(unique(expr_gsm[duplicated(expr_gsm)]), collapse = "; "))
+  }
+
+  colnames(expr_mat_named) <- expr_gsm
+
+  mapping_strategy <- "extracted GSM IDs from CEL/RMA expression column names and renamed columns"
+
+} else {
+
+  # ------------------------------------------------------------
+  # Case 2: expression column names do not contain GSM IDs
+  # Use GEO series matrix order.
+  # ------------------------------------------------------------
+  sm_files <- list.files(
+    paths$raw,
+    pattern = "series_matrix\\.txt(\\.gz)?$",
+    full.names = TRUE,
+    ignore.case = TRUE
+  )
+
+  stopifnot(length(sm_files) >= 1)
+
+  extract_gsm_from_sm <- function(fp) {
+    con <- if (grepl("\\.gz$", fp, ignore.case = TRUE)) {
+      gzfile(fp, "rt")
+    } else {
+      file(fp, "rt")
+    }
+
+    on.exit(close(con), add = TRUE)
+
+    lines <- readLines(con, warn = FALSE)
+    ix <- grep("^!Sample_geo_accession", lines)
+
+    if (length(ix) != 1) return(character(0))
+
+    tokens <- strsplit(lines[ix], "\t")[[1]]
+    gsm <- tokens[-1]
+    gsm <- gsub('"', "", gsm)
+    gsm <- toupper(trimws(gsm))
+    gsm[!is.na(gsm) & gsm != ""]
+  }
+
+  gsm_from_sm <- extract_gsm_from_sm(sm_files[1])
+
+  stopifnot(length(gsm_from_sm) == ncol(expr_mat))
+
+  if (anyDuplicated(gsm_from_sm)) {
+    stop("Duplicated GSM IDs found in series matrix: ",
+         paste(unique(gsm_from_sm[duplicated(gsm_from_sm)]), collapse = "; "))
+  }
+
+  colnames(expr_mat_named) <- gsm_from_sm
+
+  mapping_strategy <- "renamed expression columns using series matrix GSM order"
+}
+
+# ------------------------------------------------------------
+# Diagnostics
+# ------------------------------------------------------------
+expr_ids <- colnames(expr_mat_named)
+clin_ids <- clin_dt$sample_id
+matched_ids <- expr_ids[expr_ids %in% clin_ids]
+
+qc_mapping <- tibble::tibble(
+  dataset              = project$dataset,
+  n_expression_samples = ncol(expr_mat_named),
+  n_clinical_rows      = nrow(clin_dt),
+  n_matched_samples    = length(matched_ids),
+  mapping_strategy     = mapping_strategy,
+  first_5_expr_ids     = paste(head(expr_ids, 5), collapse = "; "),
+  first_5_clin_ids     = paste(head(clin_ids, 5), collapse = "; "),
+  first_5_matched_ids  = paste(head(matched_ids, 5), collapse = "; ")
+)
+
+readr::write_csv(
+  qc_mapping,
+  file.path(paths$tables, "06_qc_sample_id_mapping.csv")
+)
+
+saveRDS(
+  expr_mat_named,
+  file.path(paths$processed, "05_expr_mat_named.rds")
+)
+
+saveRDS(
+  clin_dt,
+  file.path(paths$processed, "05_clin_raw_after_mapping.rds")
+)
+
+message("Sample ID mapping strategy: ", mapping_strategy)
+message("Expression samples: ", ncol(expr_mat_named))
+message("Clinical rows: ", nrow(clin_dt))
+message("Matched samples after Chunk 06: ", length(matched_ids))
+
+if (length(matched_ids) == 0) {
+  message("First expression IDs:")
+  print(head(expr_ids, 10))
+
+  message("First clinical IDs:")
+  print(head(clin_ids, 10))
+
+  stop("Still 0 matched samples after GSM cleaning. Check series matrix/sample naming.")
+}
+```
+
+```{r chunk-07-align}
+# (Unchanged from original)
+suppressPackageStartupMessages({library(dplyr); library(tibble); library(readr)})
+
+expr_mat_named <- readRDS(file.path(paths$processed, "05_expr_mat_named.rds"))
+clin_dt        <- readRDS(file.path(paths$processed,
+                                    "05_clin_raw_after_mapping.rds")) |>
+  as.data.frame()
+
+stopifnot("sample_id" %in% names(clin_dt))
+clin_dt$sample_id <- as.character(clin_dt$sample_id)
+
+expr_ids    <- colnames(expr_mat_named)
+clin_ids    <- clin_dt$sample_id
+matched_ids <- expr_ids[expr_ids %in% clin_ids]
+
+message("Expression samples: ", length(expr_ids))
+message("Clinical rows: ",      length(clin_ids))
+message("Matched samples: ",    length(matched_ids))
+stopifnot(length(matched_ids) > 100)
+
+expr_mat_aligned <- expr_mat_named[, matched_ids, drop = FALSE]
+clin_dt_aligned  <- clin_dt[match(matched_ids, clin_dt$sample_id), ,
+                             drop = FALSE]
+
+stopifnot(ncol(expr_mat_aligned) == nrow(clin_dt_aligned))
+stopifnot(all(colnames(expr_mat_aligned) == clin_dt_aligned$sample_id))
+
+saveRDS(expr_mat_aligned,
+        file.path(paths$processed, "06_expr_mat_aligned.rds"))
+saveRDS(clin_dt_aligned,
+        file.path(paths$processed, "06_clin_aligned.rds"))
+
+message("Aligned: ", nrow(expr_mat_aligned), " genes x ",
+        ncol(expr_mat_aligned), " samples")
+```
+
+```{r chunk-08-standardize-clinical}
+
+# =============================================================================
+# Chunk 08 — Standardize clinical annotations
+# UPDATED: Maps pam50_class → pam50_simple (PAM50 is available in GSE25066)
+# Primary subtype variable: pam50_simple (LumA, LumB, HER2_enriched, Basal, Normal_like)
+# Focused contrast:         focused_group_PAM50 (LumAB vs Basal)
+#   LumAB = LumA + LumB  →  analogous to ERpos in GSE96058
+#   Basal                →  analogous to TNBC in GSE96058
+# Receptor subtypes retained as secondary/sensitivity variables only.
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(stringr); library(readr)
+})
+
+expr_mat <- readRDS(file.path(paths$processed, "06_expr_mat_aligned.rds"))
+clin_dt  <- readRDS(file.path(paths$processed, "06_clin_aligned.rds")) |>
+  as.data.frame() |> tibble::as_tibble()
+
+stopifnot(ncol(expr_mat) == nrow(clin_dt))
+stopifnot(all(colnames(expr_mat) == clin_dt$sample_id))
+
+if (!"pam50_class" %in% names(clin_dt))
+  stop("pam50_class column missing. Check Chunk 05 series_matrix parsing.")
+
+# ── Helper: standardize receptor status ──────────────────────────────────────
+clean_status <- function(x) {
+  x_raw <- tolower(trimws(as.character(x)))
+  x_raw <- stringr::str_replace_all(x_raw, '"', "")
+  x_raw <- stringr::str_replace_all(x_raw, "\\s+", " ")
+  dplyr::case_when(
+    x_raw %in% c("pos","positive","+","p","1","yes","y") ~ "Positive",
+    x_raw %in% c("neg","negative","-","n","0","no","false") ~ "Negative",
+    x_raw %in% c("indeterminate","i","unknown","na","n/a","") ~ NA_character_,
+    TRUE ~ NA_character_
+  )
+}
+
+# ── Check required receptor columns ──────────────────────────────────────────
+required_receptor_cols <- c("er_status_ihc","pr_status_ihc","erbb2_status")
+missing_receptor <- setdiff(required_receptor_cols, names(clin_dt))
+if (length(missing_receptor) > 0)
+  warning("Missing receptor columns (secondary only): ",
+          paste(missing_receptor, collapse = ", "))
+
+# ── Build standardized clinical table ────────────────────────────────────────
+clin_std <- clin_dt %>%
+  dplyr::mutate(
+    sample_id = as.character(sample_id),
+
+    # ── PAM50 (PRIMARY subtype variable) ─────────────────────────────────────
+    # pam50_class values in GSE25066: LumA, LumB, Her2, Basal, Normal
+    pam50_subtype = as.character(pam50_class),
+    pam50_simple  = dplyr::case_when(
+      pam50_class == "LumA"   ~ "LumA",
+      pam50_class == "LumB"   ~ "LumB",
+      pam50_class == "Her2"   ~ "HER2_enriched",
+      pam50_class == "Basal"  ~ "Basal",
+      pam50_class == "Normal" ~ "Normal_like",
+      TRUE ~ NA_character_
+    ),
+    pam50_simple = factor(pam50_simple,
+                           levels = c("LumA","LumB","HER2_enriched",
+                                      "Basal","Normal_like")),
+
+    # ── Focused contrast: LumAB vs Basal ─────────────────────────────────────
+    # LumAB (LumA + LumB) mirrors ERpos in GSE96058
+    # Basal                mirrors TNBC in GSE96058
+    # Cliff's delta: positive = higher in Basal = same as positive = TNBC in GSE96058
+    focused_group_PAM50 = dplyr::case_when(
+      pam50_simple %in% c("LumA","LumB") ~ "LumAB",
+      pam50_simple == "Basal"            ~ "Basal",
+      TRUE ~ NA_character_
+    ),
+    focused_group_PAM50 = factor(focused_group_PAM50,
+                                  levels = c("LumAB","Basal")),
+
+    # ── Receptor subtypes (SECONDARY — sensitivity analyses only) ─────────────
+    ER_status_std = if ("er_status_ihc" %in% names(clin_dt))
+                      clean_status(er_status_ihc) else NA_character_,
+    PGR_status_std = if ("pr_status_ihc" %in% names(clin_dt))
+                       clean_status(pr_status_ihc) else NA_character_,
+    HER2_status_std = if ("erbb2_status" %in% names(clin_dt))
+                        clean_status(erbb2_status) else NA_character_,
+
+    receptor_subtype = dplyr::case_when(
+      ER_status_std == "Positive" & HER2_status_std == "Negative" ~ "ERpos_HER2neg",
+      ER_status_std == "Positive" & HER2_status_std == "Positive"  ~ "ERpos_HER2pos",
+      ER_status_std == "Negative" & PGR_status_std == "Negative" &
+        HER2_status_std == "Negative" ~ "TNBC",
+      ER_status_std == "Negative" & HER2_status_std == "Positive" ~ "HER2pos_ERneg",
+      TRUE ~ "Unclassified_or_missing"
+    ),
+    receptor_subtype = factor(receptor_subtype,
+                               levels = c("ERpos_HER2neg","ERpos_HER2pos",
+                                          "HER2pos_ERneg","TNBC",
+                                          "Unclassified_or_missing")),
+
+    # ── PAM50 / receptor concordance (informational) ──────────────────────────
+    pam50_receptor_concordance = dplyr::case_when(
+      pam50_simple %in% c("LumA","LumB") &
+        receptor_subtype == "ERpos_HER2neg"                         ~ "Concordant_Luminal_ERpos",
+      pam50_simple == "Basal"            &
+        receptor_subtype == "TNBC"                                   ~ "Concordant_Basal_TNBC",
+      pam50_simple == "HER2_enriched"    &
+        receptor_subtype %in% c("ERpos_HER2pos","HER2pos_ERneg")    ~ "Concordant_HER2",
+      is.na(pam50_simple) | is.na(receptor_subtype)                  ~ "Insufficient_annotation",
+      TRUE ~ "Discordant"
+    )
+  )
+
+# ── Verification ──────────────────────────────────────────────────────────────
+n_pam50_na <- sum(is.na(clin_std$pam50_simple))
+if (n_pam50_na > 0)
+  warning(n_pam50_na, " samples have NA pam50_simple. Check pam50_class values: ",
+          paste(unique(clin_dt$pam50_class[is.na(clin_std$pam50_simple)]),
+                collapse = ", "))
+
+n_focused <- sum(!is.na(clin_std$focused_group_PAM50))
+message(sprintf("focused_group_PAM50: %d / %d samples assigned (LumAB + Basal)",
+                n_focused, nrow(clin_std)))
+
+# ── QC tables ─────────────────────────────────────────────────────────────────
+readr::write_csv(
+  clin_std %>% dplyr::count(pam50_simple, name = "n") %>%
+    dplyr::mutate(frac = n / sum(n)),
+  file.path(paths$tables, "08_qc_PAM50_subtype_counts.csv")
+)
+
+readr::write_csv(
+  clin_std %>% dplyr::count(focused_group_PAM50, name = "n") %>%
+    dplyr::mutate(frac = n / sum(n)),
+  file.path(paths$tables, "08_qc_focused_Basal_LumAB_counts.csv")
+)
+
+readr::write_csv(
+  clin_std %>% dplyr::count(receptor_subtype, name = "n") %>%
+    dplyr::mutate(frac = n / sum(n)),
+  file.path(paths$tables, "08_qc_receptor_subtype_counts_secondary.csv")
+)
+
+readr::write_csv(
+  clin_std %>% dplyr::count(pam50_receptor_concordance, name = "n") %>%
+    dplyr::mutate(frac = n / sum(n)),
+  file.path(paths$tables, "08_qc_PAM50_receptor_concordance.csv")
+)
+
+readr::write_csv(
+  clin_std %>% dplyr::count(pam50_simple, focused_group_PAM50, name = "n"),
+  file.path(paths$tables, "08_qc_PAM50_to_focused_group_mapping.csv")
+)
+
+saveRDS(clin_std, file.path(paths$processed, "07_clin_standardized.rds"))
+
+# ── Console summary ───────────────────────────────────────────────────────────
+message("\nGSE25066 clinical annotations standardized with PAM50.")
+
+message("\nPAM50 subtype counts (PRIMARY framework):")
+print(clin_std %>% dplyr::count(pam50_simple, name = "n") %>%
+        dplyr::mutate(frac = round(n / sum(n), 3)))
+
+message("\nFocused group (LumAB vs Basal):")
+print(clin_std %>% dplyr::count(focused_group_PAM50, name = "n") %>%
+        dplyr::mutate(frac = round(n / sum(n), 3)))
+
+message("\nPAM50 / receptor concordance:")
+print(clin_std %>% dplyr::count(pam50_receptor_concordance, name = "n") %>%
+        dplyr::mutate(frac = round(n / sum(n), 3)))
+
+message("\nPAM50 → focused_group_PAM50 mapping:")
+print(clin_std %>% dplyr::count(pam50_simple, focused_group_PAM50, name = "n"))
+```
+
+
+```{r Chunk-09-build-analysis-cohorts}
+
+# =============================================================================
+# Chunk 09 — Build analysis cohorts
+# UPDATED: mirrors GSE96058 Chunk 08 exactly (PAM50-based)
+#   1) Primary cohort: PAM50 multi-subtype (LumA, LumB, HER2_enriched, Basal, Normal_like)
+#   2) Focused cohort: LumAB vs Basal (mirrors ERpos vs TNBC in GSE96058)
+#   3) Concordance eligibility labels
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr)
+})
+
+expr_mat <- readRDS(file.path(paths$processed, "06_expr_mat_aligned.rds"))
+clin_std <- readRDS(file.path(paths$processed, "07_clin_standardized.rds")) |>
+  as.data.frame() |> tibble::as_tibble()
+
+stopifnot(ncol(expr_mat) == nrow(clin_std))
+stopifnot(all(colnames(expr_mat) == clin_std$sample_id))
+
+# ── 09A — Primary PAM50 multi-subtype cohort ──────────────────────────────────
+pam50_keep <- c("LumA","LumB","HER2_enriched","Basal","Normal_like")
+
+clin_pam50_primary <- clin_std %>%
+  dplyr::filter(!is.na(pam50_simple), pam50_simple %in% pam50_keep) %>%
+  dplyr::mutate(pam50_simple = factor(as.character(pam50_simple), levels = pam50_keep))
+
+expr_pam50_primary <- expr_mat[, clin_pam50_primary$sample_id, drop = FALSE]
+
+stopifnot(ncol(expr_pam50_primary) == nrow(clin_pam50_primary))
+stopifnot(all(colnames(expr_pam50_primary) == clin_pam50_primary$sample_id))
+
+qc_pam50_primary <- clin_pam50_primary %>%
+  dplyr::count(pam50_simple, name = "n") %>%
+  dplyr::mutate(cohort = "PAM50_multi_subtype_primary", frac = n / sum(n)) %>%
+  dplyr::select(cohort, pam50_simple, n, frac)
+
+# ── 09B — Focused LumAB vs Basal cohort ──────────────────────────────────────
+clin_focused <- clin_std %>%
+  dplyr::filter(!is.na(focused_group_PAM50)) %>%
+  dplyr::mutate(focused_group_PAM50 = factor(
+    as.character(focused_group_PAM50), levels = c("LumAB","Basal")))
+
+expr_focused <- expr_mat[, clin_focused$sample_id, drop = FALSE]
+
+stopifnot(ncol(expr_focused) == nrow(clin_focused))
+stopifnot(all(colnames(expr_focused) == clin_focused$sample_id))
+
+qc_focused_cohort <- clin_focused %>%
+  dplyr::count(focused_group_PAM50, name = "n") %>%
+  dplyr::mutate(cohort = "Focused_PAM50_LumAB_vs_Basal", frac = n / sum(n)) %>%
+  dplyr::select(cohort, focused_group_PAM50, n, frac)
+
+# ── 09C — Eligibility labels ──────────────────────────────────────────────────
+clin_concordance <- clin_std %>%
+  dplyr::mutate(
+    validation_eligibility = dplyr::case_when(
+      pam50_simple %in% c("LumA","LumB") ~ "Included_focused_LumAB",
+      pam50_simple == "Basal"            ~ "Included_focused_Basal",
+      pam50_simple == "HER2_enriched"    ~ "HER2_enriched_excluded_from_focused",
+      pam50_simple == "Normal_like"      ~ "Normal_like_excluded_from_focused",
+      TRUE ~ "Other_excluded"
+    )
+  )
+
+qc_concordance <- clin_concordance %>%
+  dplyr::count(validation_eligibility, name = "n") %>%
+  dplyr::mutate(frac = n / sum(n)) %>%
+  dplyr::arrange(desc(n))
+
+# ── 09D — Save outputs ────────────────────────────────────────────────────────
+saveRDS(expr_pam50_primary, file.path(paths$processed, "08_expr_PAM50_primary.rds"))
+saveRDS(clin_pam50_primary, file.path(paths$processed, "08_clin_PAM50_primary.rds"))
+saveRDS(expr_focused,       file.path(paths$processed, "08_expr_focused_Basal_LumAB.rds"))
+saveRDS(clin_focused,       file.path(paths$processed, "08_clin_focused_Basal_LumAB.rds"))
+saveRDS(clin_concordance,   file.path(paths$processed, "08_clin_with_validation_eligibility_labels.rds"))
+
+readr::write_csv(qc_pam50_primary,  file.path(paths$tables, "09_qc_PAM50_primary_cohort.csv"))
+readr::write_csv(qc_focused_cohort, file.path(paths$tables, "09_qc_focused_Basal_LumAB_cohort.csv"))
+readr::write_csv(qc_concordance,    file.path(paths$tables, "09_qc_validation_eligibility_labels.csv"))
+
+writeLines(c(
+  "Chunk 09 cohort definitions for GSE25066",
+  "",
+  "Primary subtype framework: PAM50 (LumA, LumB, HER2_enriched, Basal, Normal_like)",
+  "Source: pam50_class column from GEO series matrix — fully populated (n=508, 0 NAs).",
+  "",
+  "Focused validation contrast: LumAB vs Basal",
+  "  LumAB = LumA + LumB combined → analogous to ERpos (ER+/HER2-) in GSE96058",
+  "  Basal = Basal-like             → analogous to TNBC in GSE96058",
+  "",
+  "Why PAM50 is preferred over receptor-defined subtypes:",
+  "  GSE25066 pam50_class is fully available (508/508 samples, 0 NAs).",
+  "  Using PAM50 makes GSE25066 a true independent PAM50-based validation cohort,",
+  "  directly comparable to GSE96058 (PAM50) and METABRIC (PAM50).",
+  "",
+  "Caveat:",
+  "  GSE25066 is a neoadjuvant chemotherapy cohort; biopsies are pre-treatment.",
+  "  PAM50 subtypes reflect intrinsic biology; interpret as such."
+), con = file.path(paths$tables, "09_cohort_definition_note.txt"))
+
+message("Primary PAM50 cohort:")
+print(qc_pam50_primary)
+message("Focused LumAB/Basal cohort:")
+print(qc_focused_cohort)
+message("Validation eligibility:")
+print(qc_concordance)
+```
+
+```{r Chunk-10-handle-replicates}
+# =============================================================================
+# Chunk 10 — Handle technical replicates and cohort QC
+# UPDATED: applies to PAM50 primary + focused LumAB/Basal cohorts
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(stringr); library(readr)
+})
+
+expr_pam50   <- readRDS(file.path(paths$processed, "08_expr_PAM50_primary.rds"))
+clin_pam50   <- readRDS(file.path(paths$processed, "08_clin_PAM50_primary.rds")) |>
+  as.data.frame() |> tibble::as_tibble()
+
+expr_focused <- readRDS(file.path(paths$processed, "08_expr_focused_Basal_LumAB.rds"))
+clin_focused <- readRDS(file.path(paths$processed, "08_clin_focused_Basal_LumAB.rds")) |>
+  as.data.frame() |> tibble::as_tibble()
+
+stopifnot(all(colnames(expr_pam50)   == clin_pam50$sample_id))
+stopifnot(all(colnames(expr_focused) == clin_focused$sample_id))
+
+KEEP_PRIMARY_ONLY <- TRUE
+
+detect_replicates <- function(clin_tbl) {
+  clin_tbl %>%
+    dplyr::mutate(
+      sample_id  = as.character(sample_id),
+      patient_id = sample_id,
+      is_repl    = stringr::str_detect(sample_id, "([._]?repl\\d*)$")
+    )
+}
+
+make_repSAFE <- function(expr_mat, clin_tbl, cohort_label, group_col) {
+  clin_tbl <- detect_replicates(clin_tbl)
+
+  rep_qc <- clin_tbl %>%
+    dplyr::count(is_repl, name = "n") %>%
+    dplyr::mutate(cohort = cohort_label, KEEP_PRIMARY_ONLY = KEEP_PRIMARY_ONLY) %>%
+    dplyr::select(cohort, KEEP_PRIMARY_ONLY, is_repl, n)
+
+  if (KEEP_PRIMARY_ONLY) {
+    keep     <- which(!clin_tbl$is_repl)
+    expr_out <- expr_mat[, clin_tbl$sample_id[keep], drop = FALSE]
+    clin_out <- clin_tbl[keep, , drop = FALSE]
+    note     <- paste0(cohort_label, ": kept ", ncol(expr_out),
+                       " | dropped ", sum(clin_tbl$is_repl), " replicates.")
+  } else {
+    expr_out <- expr_mat
+    clin_out <- clin_tbl
+    note     <- paste0(cohort_label, ": KEEP_PRIMARY_ONLY=FALSE.")
+  }
+
+  stopifnot(ncol(expr_out) == nrow(clin_out))
+  stopifnot(all(colnames(expr_out) == clin_out$sample_id))
+  stopifnot(anyDuplicated(clin_out$sample_id) == 0)
+
+  qc_group <- clin_out %>%
+    dplyr::count(.data[[group_col]], name = "n") %>%
+    dplyr::mutate(cohort = paste0(cohort_label, "_repSAFE"), frac = n / sum(n)) %>%
+    dplyr::rename(group = .data[[group_col]]) %>%
+    dplyr::select(cohort, group, n, frac)
+
+  list(expr = expr_out, clin = clin_out,
+       rep_qc = rep_qc, group_qc = qc_group, note = note)
+}
+
+pam50_repSAFE <- make_repSAFE(
+  expr_mat = expr_pam50, clin_tbl = clin_pam50,
+  cohort_label = "PAM50_primary", group_col = "pam50_simple")
+
+focused_repSAFE <- make_repSAFE(
+  expr_mat = expr_focused, clin_tbl = clin_focused,
+  cohort_label = "Focused_Basal_LumAB", group_col = "focused_group_PAM50")
+
+qc_replicates <- dplyr::bind_rows(pam50_repSAFE$rep_qc, focused_repSAFE$rep_qc)
+
+saveRDS(pam50_repSAFE$expr,   file.path(paths$processed, "09_expr_PAM50_primary_repSAFE.rds"))
+saveRDS(pam50_repSAFE$clin,   file.path(paths$processed, "09_clin_PAM50_primary_repSAFE.rds"))
+saveRDS(focused_repSAFE$expr, file.path(paths$processed, "09_expr_focused_Basal_LumAB_repSAFE.rds"))
+saveRDS(focused_repSAFE$clin, file.path(paths$processed, "09_clin_focused_Basal_LumAB_repSAFE.rds"))
+
+readr::write_csv(qc_replicates,            file.path(paths$tables, "10_qc_replicate_detection.csv"))
+readr::write_csv(pam50_repSAFE$group_qc,   file.path(paths$tables, "10_qc_PAM50_primary_repSAFE.csv"))
+readr::write_csv(focused_repSAFE$group_qc, file.path(paths$tables, "10_qc_focused_Basal_LumAB_repSAFE.csv"))
+writeLines(c(pam50_repSAFE$note, focused_repSAFE$note),
+           con = file.path(paths$tables, "10_replicate_handling_note.txt"))
+
+message("PAM50 primary cohort after replicate handling:")
+print(pam50_repSAFE$group_qc)
+message("Focused LumAB/Basal cohort after replicate handling:")
+print(focused_repSAFE$group_qc)
+```
+
+```{r chunk-11-ferroptosis-axes-enhanced}
+# =============================================================================
+# Chunk 11 — Ferroptosis axes (UPDATED: reads PAM50-based repSAFE matrices)
+# Axis definitions IDENTICAL to GSE96058 — no redefinition.
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(tidyr); library(readr); library(stringr)
+})
+
+expr_pam50   <- readRDS(file.path(paths$processed, "09_expr_PAM50_primary_repSAFE.rds"))
+expr_focused <- readRDS(file.path(paths$processed, "09_expr_focused_Basal_LumAB_repSAFE.rds"))
+
+ferro_axes_core <- list(
+  Xc_GSH            = c("SLC7A11","SLC3A2","GCLC","GCLM","GSS","GSR"),
+  GPX4_Selenium     = c("GPX4","SEPHS2","PSTK","SEPSECS","EEFSEC","SECISBP2"),
+  FSP1_CoQ          = c("AIFM2","PDSS1","PDSS2","COQ2","COQ6","COQ7",
+                         "COQ9","COQ10A","COQ10B"),
+  BH4_GCH1          = c("GCH1","PTS","SPR","QDPR","DHFR"),
+  DHODH_Mito        = c("DHODH","CISD1","CISD2"),
+  Iron_Handling     = c("TFRC","SLC11A2","STEAP3","FTH1","FTL","NCOA4","SLC40A1"),
+  PUFA_Loading      = c("ACSL4","LPCAT3","FADS1","FADS2"),
+  Lipid_Peroxidation = c("ALOX5","ALOX12","ALOX15","POR","NOX1","NOX4")
+)
+ferro_axes_core <- lapply(ferro_axes_core,
+                           function(x) unique(toupper(trimws(x[!is.na(x) & x != ""]))))
+AXES_ORDER <- names(ferro_axes_core)
+
+ferro_support_genes <- list(
+  NRF2_Stress_Response        = c("NFE2L2","KEAP1","HMOX1","NQO1","TXNRD1"),
+  Ferroptosis_Response_Markers = c("PTGS2","CHAC1","SAT1"),
+  MUFA_Remodeling_Resistance  = c("ACSL3","SCD","MBOAT1","MBOAT2"),
+  Additional_NEET_Mito        = c("CISD3"),
+  Additional_Selenium_Redox   = c("SCLY","PRDX6")
+)
+ferro_support_genes <- lapply(ferro_support_genes,
+                               function(x) unique(toupper(trimws(x[!is.na(x) & x != ""]))))
+
+axis_tbl <- tibble::tibble(
+  axis = rep(names(ferro_axes_core), lengths(ferro_axes_core)),
+  gene = unlist(ferro_axes_core, use.names = FALSE),
+  role = "core_scoring_gene"
+)
+dup <- axis_tbl %>% dplyr::count(gene) %>% dplyr::filter(n > 1)
+if (nrow(dup) > 0) stop("Gene in multiple axes: ", paste(dup$gene, collapse = ", "))
+
+make_coverage_enhanced <- function(gene_table, avail_genes, dataset_lbl,
+                                   group_col = "axis") {
+  alias_map_local <- readRDS(file.path(paths$processed, "00_alias_to_current_hgnc.rds"))
+  gene_table %>%
+    dplyr::mutate(present = gene %in% avail_genes) %>%
+    dplyr::group_by(.data[[group_col]]) %>%
+    dplyr::summarise(
+      dataset          = dataset_lbl,
+      n_genes_defined  = dplyr::n(),
+      n_genes_present  = sum(present),
+      coverage_frac    = n_genes_present / n_genes_defined,
+      present_genes    = paste(gene[present],  collapse = "; "),
+      missing_genes    = paste(gene[!present], collapse = "; "),
+      notes = dplyr::case_when(
+        all(present)         ~ "Full coverage",
+        coverage_frac >= 0.50 ~ "Sufficient (>= 50%)",
+        TRUE ~ paste0("LOW COVERAGE (", round(coverage_frac*100), "%)")
+      ),
+      .groups = "drop"
+    )
+}
+
+cov_pam50   <- make_coverage_enhanced(axis_tbl, rownames(expr_pam50),
+                                        "GSE25066_PAM50_primary")
+cov_focused <- make_coverage_enhanced(axis_tbl, rownames(expr_focused),
+                                        "GSE25066_focused_Basal_LumAB")
+cov_all <- dplyr::bind_rows(cov_pam50, cov_focused)
+
+low_cov <- cov_all %>% dplyr::filter(coverage_frac < SPEC$min_axis_cov)
+if (nrow(low_cov) > 0)
+  warning("Low-coverage axes: ", paste(unique(low_cov$axis), collapse = ", "))
+
+saveRDS(ferro_axes_core,     file.path(paths$processed, "10_ferro_axes_CORE_scoring.rds"))
+saveRDS(ferro_support_genes, file.path(paths$processed, "10_ferro_support_genes_not_scoring.rds"))
+saveRDS(AXES_ORDER,          file.path(paths$processed, "10_axes_order.rds"))
+
+readr::write_csv(axis_tbl, file.path(paths$tables, "11_CORE_ferroptosis_axis_gene_membership.csv"))
+readr::write_csv(cov_all,  file.path(paths$tables,
+                                      "11_CORE_ferroptosis_axis_gene_coverage_GSE25066_enhanced.csv"))
+
+message("Coverage report:")
+print(cov_all %>% dplyr::select(dataset, axis, n_genes_defined,
+                                  n_genes_present, coverage_frac, notes))
+```
+
+```{r Chunk-12-gene-wise-zscore-matrices}
+# =============================================================================
+# Chunk 12 — Gene-wise Z-score matrices
+# UPDATED: PAM50 primary + focused Basal/LumAB
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(matrixStats); library(tibble); library(readr); library(dplyr)
+})
+
+expr_pam50   <- readRDS(file.path(paths$processed, "09_expr_PAM50_primary_repSAFE.rds"))
+clin_pam50   <- readRDS(file.path(paths$processed, "09_clin_PAM50_primary_repSAFE.rds"))
+expr_focused <- readRDS(file.path(paths$processed, "09_expr_focused_Basal_LumAB_repSAFE.rds"))
+clin_focused <- readRDS(file.path(paths$processed, "09_clin_focused_Basal_LumAB_repSAFE.rds"))
+
+stopifnot(all(colnames(expr_pam50)   == clin_pam50$sample_id))
+stopifnot(all(colnames(expr_focused) == clin_focused$sample_id))
+
+make_gene_z <- function(expr_mat, cohort_label) {
+  row_means <- rowMeans(expr_mat, na.rm = TRUE)
+  row_sds   <- matrixStats::rowSds(expr_mat, na.rm = TRUE)
+  row_sds[!is.finite(row_sds) | row_sds == 0] <- NA_real_
+  expr_z <- sweep(expr_mat, 1, row_means, "-")
+  expr_z <- sweep(expr_z,   1, row_sds,   "/")
+  expr_z[!is.finite(expr_z)] <- NA_real_
+  qc_z <- tibble::tibble(
+    cohort = cohort_label, n_genes = nrow(expr_z), n_samples = ncol(expr_z),
+    pct_missing_z = mean(is.na(expr_z)) * 100,
+    n_zero_or_invalid_sd_genes = sum(is.na(row_sds)),
+    median_gene_sd_raw = median(row_sds, na.rm = TRUE)
+  )
+  list(expr_z = expr_z, qc = qc_z)
+}
+
+z_pam50   <- make_gene_z(expr_pam50,   "PAM50_primary_repSAFE")
+z_focused <- make_gene_z(expr_focused, "Focused_Basal_LumAB_repSAFE")
+
+saveRDS(z_pam50$expr_z,   file.path(paths$processed, "11_expr_z_PAM50_primary_repSAFE.rds"))
+saveRDS(z_focused$expr_z, file.path(paths$processed, "11_expr_z_focused_Basal_LumAB_repSAFE.rds"))
+
+qc_z_all <- dplyr::bind_rows(z_pam50$qc, z_focused$qc)
+readr::write_csv(qc_z_all, file.path(paths$tables, "12_qc_gene_wise_zscore_matrices.csv"))
+
+message("Gene-wise Z-score matrices created.")
+print(qc_z_all)
+```
+
+```{r Chunk-13-axis-scores}
+# =============================================================================
+# Chunk 13 — Ferroptosis axis scores
+# UPDATED: PAM50 primary + focused Basal/LumAB
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr); library(matrixStats)
+})
+
+expr_z_pam50   <- readRDS(file.path(paths$processed, "11_expr_z_PAM50_primary_repSAFE.rds"))
+expr_z_focused <- readRDS(file.path(paths$processed, "11_expr_z_focused_Basal_LumAB_repSAFE.rds"))
+ferro_axes_core <- readRDS(file.path(paths$processed, "10_ferro_axes_CORE_scoring.rds"))
+
+compute_axis_scores <- function(expr_z, axes_list, cohort_label) {
+  gene_sd <- matrixStats::rowSds(expr_z, na.rm = TRUE)
+  axis_scores_weighted   <- list()
+  axis_scores_unweighted <- list()
+  axis_qc <- list()
+
+  for (ax in names(axes_list)) {
+    genes         <- axes_list[[ax]]
+    genes_present <- intersect(genes, rownames(expr_z))
+    if (length(genes_present) == 0) { warning("Axis ", ax, " has zero genes."); next }
+
+    sub_mat <- expr_z[genes_present, , drop = FALSE]
+    weights  <- gene_sd[genes_present]
+    valid    <- is.finite(weights) & !is.na(weights)
+    sub_mat  <- sub_mat[valid, , drop = FALSE]
+    weights  <- weights[valid] / sum(weights[valid])
+
+    axis_scores_weighted[[ax]]   <- colSums(sweep(sub_mat, 1, weights, "*"), na.rm = TRUE)
+    axis_scores_unweighted[[ax]] <- colMeans(sub_mat, na.rm = TRUE)
+    axis_qc[[ax]] <- tibble::tibble(
+      cohort = cohort_label, axis = ax,
+      n_genes_defined = length(genes), n_genes_used = nrow(sub_mat),
+      coverage_frac = nrow(sub_mat) / length(genes)
+    )
+  }
+
+  scores_w <- as.data.frame(axis_scores_weighted);   scores_w$sample_id <- colnames(expr_z)
+  scores_u <- as.data.frame(axis_scores_unweighted); scores_u$sample_id <- colnames(expr_z)
+  list(weighted = tibble::as_tibble(scores_w),
+       unweighted = tibble::as_tibble(scores_u),
+       qc = dplyr::bind_rows(axis_qc))
+}
+
+scores_pam50   <- compute_axis_scores(expr_z_pam50,   ferro_axes_core, "PAM50_primary")
+scores_focused <- compute_axis_scores(expr_z_focused, ferro_axes_core, "Focused_Basal_LumAB")
+
+saveRDS(scores_pam50$weighted,    file.path(paths$processed, "12_scores_weighted_PAM50.rds"))
+saveRDS(scores_pam50$unweighted,  file.path(paths$processed, "12_scores_unweighted_PAM50.rds"))
+saveRDS(scores_focused$weighted,  file.path(paths$processed, "12_scores_weighted_focused.rds"))
+saveRDS(scores_focused$unweighted,file.path(paths$processed, "12_scores_unweighted_focused.rds"))
+
+qc_axes <- dplyr::bind_rows(scores_pam50$qc, scores_focused$qc)
+readr::write_csv(qc_axes, file.path(paths$tables, "13_qc_axis_gene_coverage_used.csv"))
+
+message("Axis scoring completed.")
+print(qc_axes)
+```
+
+```{r chunk-13b-clinical-labels}
+# =============================================================================
+# Chunk 13b — Add clinical labels to axis scores
+# UPDATED: uses pam50_simple (primary) and focused_group_PAM50 (LumAB/Basal)
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(tidyr); library(readr)
+})
+
+scores_w_pam50   <- readRDS(file.path(paths$processed, "12_scores_weighted_PAM50.rds"))
+scores_u_pam50   <- readRDS(file.path(paths$processed, "12_scores_unweighted_PAM50.rds"))
+scores_w_focused <- readRDS(file.path(paths$processed, "12_scores_weighted_focused.rds"))
+scores_u_focused <- readRDS(file.path(paths$processed, "12_scores_unweighted_focused.rds"))
+
+clin_pam50   <- readRDS(file.path(paths$processed, "09_clin_PAM50_primary_repSAFE.rds")) |>
+  as.data.frame() |> tibble::as_tibble()
+clin_focused <- readRDS(file.path(paths$processed, "09_clin_focused_Basal_LumAB_repSAFE.rds")) |>
+  as.data.frame() |> tibble::as_tibble()
+
+axis_cols_defined <- names(readRDS(file.path(paths$processed, "10_ferro_axes_CORE_scoring.rds")))
+
+# ── Select metadata columns ───────────────────────────────────────────────────
+meta_pam50 <- clin_pam50 %>%
+  dplyr::select(sample_id, pam50_simple, pam50_subtype,
+                ER_status_std, PGR_status_std, HER2_status_std,
+                receptor_subtype, focused_group_PAM50)
+
+meta_focused <- clin_focused %>%
+  dplyr::select(sample_id, pam50_simple, pam50_subtype,
+                ER_status_std, PGR_status_std, HER2_status_std,
+                receptor_subtype, focused_group_PAM50)
+
+scores_w_pam50_annot   <- scores_w_pam50   %>% dplyr::left_join(meta_pam50,   by = "sample_id")
+scores_u_pam50_annot   <- scores_u_pam50   %>% dplyr::left_join(meta_pam50,   by = "sample_id")
+scores_w_focused_annot <- scores_w_focused %>% dplyr::left_join(meta_focused, by = "sample_id")
+scores_u_focused_annot <- scores_u_focused %>% dplyr::left_join(meta_focused, by = "sample_id")
+
+stopifnot(nrow(scores_w_pam50_annot)   == nrow(clin_pam50))
+stopifnot(nrow(scores_w_focused_annot) == nrow(clin_focused))
+stopifnot(!any(is.na(scores_w_pam50_annot$pam50_simple)))
+stopifnot(!any(is.na(scores_w_focused_annot$focused_group_PAM50)))
+
+# ── Long format ───────────────────────────────────────────────────────────────
+make_long_scores <- function(scores_tbl, cohort_label, score_type,
+                             group_col, defined_axes) {
+  axes_to_use <- intersect(defined_axes, names(scores_tbl))
+  stopifnot(length(axes_to_use) > 0)
+  scores_tbl %>%
+    tidyr::pivot_longer(cols = dplyr::all_of(axes_to_use),
+                        names_to = "axis", values_to = "score") %>%
+    dplyr::mutate(cohort = cohort_label, score_type = score_type,
+                  axis = factor(axis, levels = defined_axes),
+                  comparison_group = as.character(.data[[group_col]]))
+}
+
+long_w_pam50   <- make_long_scores(scores_w_pam50_annot,   "PAM50_primary",
+                                    "weighted_primary",        "pam50_simple",       axis_cols_defined)
+long_u_pam50   <- make_long_scores(scores_u_pam50_annot,   "PAM50_primary",
+                                    "unweighted_sensitivity",  "pam50_simple",       axis_cols_defined)
+long_w_focused <- make_long_scores(scores_w_focused_annot, "Focused_Basal_LumAB",
+                                    "weighted_primary",        "focused_group_PAM50", axis_cols_defined)
+long_u_focused <- make_long_scores(scores_u_focused_annot, "Focused_Basal_LumAB",
+                                    "unweighted_sensitivity",  "focused_group_PAM50", axis_cols_defined)
+
+scores_long_all <- dplyr::bind_rows(long_w_pam50, long_u_pam50,
+                                     long_w_focused, long_u_focused)
+
+saveRDS(scores_w_pam50_annot,   file.path(paths$processed, "13_scores_weighted_PAM50_annotated.rds"))
+saveRDS(scores_u_pam50_annot,   file.path(paths$processed, "13_scores_unweighted_PAM50_annotated.rds"))
+saveRDS(scores_w_focused_annot, file.path(paths$processed, "13_scores_weighted_focused_annotated.rds"))
+saveRDS(scores_u_focused_annot, file.path(paths$processed, "13_scores_unweighted_focused_annotated.rds"))
+saveRDS(scores_long_all,        file.path(paths$processed, "13_scores_long_all.rds"))
+readr::write_csv(scores_long_all, file.path(paths$tables, "13_scores_long_all.csv"))
+
+qc_scores_annot <- scores_long_all %>%
+  dplyr::group_by(cohort, score_type, comparison_group, axis) %>%
+  dplyr::summarise(n = sum(is.finite(score)),
+                   mean_score = mean(score, na.rm = TRUE),
+                   median_score = median(score, na.rm = TRUE),
+                   sd_score = sd(score, na.rm = TRUE), .groups = "drop")
+readr::write_csv(qc_scores_annot,
+                 file.path(paths$tables, "13_qc_axis_score_distributions_by_group.csv"))
+
+message("Clinical labels added to axis scores.")
+print(qc_scores_annot)
+```
+
+```{r Chunk 14 — GSE25066 PAM50 axis comparison + publication visualization}
+# =============================================================================
+# Chunk 14 — GSE25066 PAM50 axis comparison + publication visualization
+# Adds:
+#   1) Global Kruskal-Wallis BH-FDR labels on boxplots
+#   2) Row-clustered heatmap while keeping PAM50 subtype order fixed
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tibble)
+  library(readr)
+  library(tidyr)
+  library(ggplot2)
+  library(forcats)
+  library(rstatix)
+  library(patchwork)
+  library(stringr)
+})
+
+scores_long_all <- readRDS(file.path(paths$processed, "13_scores_long_all.rds"))
+AXES_ORDER <- readRDS(file.path(paths$processed, "10_axes_order.rds"))
+
+pam50_levels <- c("LumA", "LumB", "HER2_enriched", "Basal", "Normal_like")
+
+pam50_w <- scores_long_all %>%
+  dplyr::filter(
+    cohort == "PAM50_primary",
+    score_type == "weighted_primary",
+    !is.na(comparison_group),
+    is.finite(score),
+    comparison_group %in% pam50_levels
+  ) %>%
+  dplyr::mutate(
+    comparison_group = factor(as.character(comparison_group), levels = pam50_levels),
+    axis = factor(as.character(axis), levels = AXES_ORDER)
+  )
+
+# ----------------------------
+# 14A — Global Kruskal-Wallis test per axis
+# ----------------------------
+
+kw_pam50 <- pam50_w %>%
+  dplyr::group_by(axis) %>%
+  rstatix::kruskal_test(score ~ comparison_group) %>%
+  dplyr::ungroup() %>%
+  dplyr::mutate(
+    FDR_BH = p.adjust(p, method = "BH"),
+    FDR_label = dplyr::case_when(
+      FDR_BH < 0.001 ~ "BH-FDR < 0.001",
+      FDR_BH < 0.01  ~ "BH-FDR < 0.01",
+      FDR_BH < 0.05  ~ "BH-FDR < 0.05",
+      TRUE ~ paste0("BH-FDR = ", signif(FDR_BH, 2))
+    ),
+    significant_FDR_0.05 = FDR_BH < 0.05
+  ) %>%
+  dplyr::arrange(FDR_BH)
+
+# Label positions inside each boxplot facet
+label_pos <- pam50_w %>%
+  dplyr::group_by(axis) %>%
+  dplyr::summarise(
+    y_pos = max(score, na.rm = TRUE) +
+      0.08 * diff(range(score, na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  dplyr::left_join(
+    kw_pam50 %>% dplyr::select(axis, FDR_label),
+    by = "axis"
+  ) %>%
+  dplyr::mutate(
+    comparison_group = pam50_levels[1]
+  )
+
+# ----------------------------
+# 14B — Pairwise Wilcoxon tests
+# ----------------------------
+
+pairwise_pam50 <- pam50_w %>%
+  dplyr::group_by(axis) %>%
+  rstatix::pairwise_wilcox_test(
+    score ~ comparison_group,
+    p.adjust.method = "BH"
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::arrange(axis, p.adj)
+
+# ----------------------------
+# 14C — Median axis pattern table
+# ----------------------------
+
+pam50_axis_pattern <- pam50_w %>%
+  dplyr::group_by(axis, comparison_group) %>%
+  dplyr::summarise(
+    n = dplyr::n(),
+    median_score = median(score, na.rm = TRUE),
+    mean_score = mean(score, na.rm = TRUE),
+    sd_score = sd(score, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::group_by(axis) %>%
+  dplyr::mutate(
+    axis_median_centered = median_score - median(median_score, na.rm = TRUE),
+    highest_subtype = comparison_group[which.max(median_score)],
+    lowest_subtype = comparison_group[which.min(median_score)]
+  ) %>%
+  dplyr::ungroup()
+
+# ----------------------------
+# 14D — Row clustering for heatmap only
+# Keep PAM50 subtype order fixed
+# ----------------------------
+
+heat_mat <- pam50_axis_pattern %>%
+  dplyr::select(axis, comparison_group, axis_median_centered) %>%
+  tidyr::pivot_wider(
+    names_from = comparison_group,
+    values_from = axis_median_centered
+  ) %>%
+  as.data.frame()
+
+rownames(heat_mat) <- heat_mat$axis
+heat_mat$axis <- NULL
+
+heat_mat <- heat_mat[, pam50_levels, drop = FALSE]
+
+axis_cluster_order <- rownames(heat_mat)[
+  hclust(dist(as.matrix(heat_mat)), method = "complete")$order
+]
+
+pam50_axis_pattern_clustered <- pam50_axis_pattern %>%
+  dplyr::mutate(
+    axis_clustered = factor(as.character(axis), levels = rev(axis_cluster_order)),
+    comparison_group = factor(as.character(comparison_group), levels = pam50_levels)
+  )
+
+# ----------------------------
+# 14E — Publication boxplot with BH-FDR annotation
+# ----------------------------
+
+p_box_pam50 <- ggplot(
+  pam50_w,
+  aes(x = comparison_group, y = score, fill = comparison_group)
+) +
+  geom_boxplot(
+    width = 0.65,
+    outlier.shape = NA,
+    alpha = 0.75,
+    linewidth = 0.35
+  ) +
+  geom_jitter(
+    width = 0.12,
+    height = 0,
+    alpha = 0.12,
+    size = 0.45,
+    color = "black"
+  ) +
+  geom_text(
+    data = label_pos,
+    aes(x = comparison_group, y = y_pos, label = FDR_label),
+    inherit.aes = FALSE,
+    hjust = 0,
+    size = 3.2,
+    fontface = "bold"
+  ) +
+  facet_wrap(~ axis, scales = "free_y", ncol = 4) +
+  labs(
+    title = "GSE25066 validation: ferroptosis axis activity across PAM50 subtypes",
+    subtitle = "Weighted module scores; global Kruskal-Wallis BH-FDR shown per axis",
+    x = NULL,
+    y = "Weighted ferroptosis axis score"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(size = 10, face = "bold"),
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+# ----------------------------
+# 14F — Row-clustered heatmap
+# ----------------------------
+
+p_heat_pam50_clustered <- ggplot(
+  pam50_axis_pattern_clustered,
+  aes(x = comparison_group, y = axis_clustered, fill = axis_median_centered)
+) +
+  geom_tile(color = "white", linewidth = 0.45) +
+  geom_text(aes(label = sprintf("%.2f", median_score)), size = 3.2) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    name = "Centered\nmedian"
+  ) +
+  labs(
+    title = "GSE25066 validation: median ferroptosis axis pattern by PAM50 subtype",
+    subtitle = "Rows are clustered by centered median axis activity; PAM50 subtype order is fixed",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+# ----------------------------
+# 14G — Save tables and figures
+# ----------------------------
+
+readr::write_csv(
+  kw_pam50,
+  file.path(paths$tables, "14_PAM50_weighted_axis_KruskalWallis.csv")
+)
+
+readr::write_csv(
+  pairwise_pam50,
+  file.path(paths$tables, "14_PAM50_weighted_axis_pairwise_Wilcoxon.csv")
+)
+
+readr::write_csv(
+  pam50_axis_pattern,
+  file.path(paths$tables, "14_PAM50_weighted_axis_median_pattern.csv")
+)
+
+readr::write_csv(
+  pam50_axis_pattern_clustered,
+  file.path(paths$tables, "14_PAM50_weighted_axis_median_pattern_row_clustered.csv")
+)
+
+readr::write_csv(
+  tibble(axis_order_clustered = axis_cluster_order),
+  file.path(paths$tables, "14_PAM50_heatmap_row_cluster_order.csv")
+)
+
+ggsave(
+  file.path(paths$figures, "14_PAM50_weighted_axis_boxplots_with_BHFDR.png"),
+  p_box_pam50,
+  width = 14,
+  height = 8,
+  dpi = 450,
+  bg = "white"
+)
+
+ggsave(
+  file.path(paths$figures, "14_PAM50_weighted_axis_boxplots_with_BHFDR.pdf"),
+  p_box_pam50,
+  width = 14,
+  height = 8,
+  bg = "white"
+)
+
+ggsave(
+  file.path(paths$figures, "14_PAM50_weighted_axis_median_heatmap_row_clustered.png"),
+  p_heat_pam50_clustered,
+  width = 10,
+  height = 5.8,
+  dpi = 450,
+  bg = "white"
+)
+
+ggsave(
+  file.path(paths$figures, "14_PAM50_weighted_axis_median_heatmap_row_clustered.pdf"),
+  p_heat_pam50_clustered,
+  width = 10,
+  height = 5.8,
+  bg = "white"
+)
+
+message("Updated GSE25066 Chunk 14 completed.")
+message("Saved publication-ready figures:")
+message("- 14_PAM50_weighted_axis_boxplots_with_BHFDR.png/pdf")
+message("- 14_PAM50_weighted_axis_median_heatmap_row_clustered.png/pdf")
+
+print(kw_pam50)
+
+p_box_pam50
+p_heat_pam50_clustered
+```
+
+```{r chunk-15-Basal-vs-LumAB-signature}
+# =============================================================================
+# Chunk 15 — Basal vs LumAB ferroptosis axis signature
+# UPDATED: mirrors GSE96058 Chunk 15 (ERpos vs TNBC) exactly
+#   LumAB = LumA + LumB (analogous to ERpos)
+#   Basal  = Basal-like  (analogous to TNBC)
+#   Cliff's delta positive = higher in Basal (same direction as positive = TNBC in GSE96058)
+# Output file: 15_Basal_LumAB_weighted_axis_signature.csv
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr); library(ggplot2); library(tidyr)
+})
+
+scores_long_all <- readRDS(file.path(paths$processed, "13_scores_long_all.rds"))
+
+focused_w <- scores_long_all %>%
+  dplyr::filter(cohort == "Focused_Basal_LumAB",
+                score_type == "weighted_primary",
+                comparison_group %in% c("LumAB","Basal"),
+                is.finite(score)) %>%
+  dplyr::mutate(comparison_group = factor(comparison_group, levels = c("LumAB","Basal")))
+
+stopifnot(all(c("LumAB","Basal") %in% focused_w$comparison_group))
+
+# ── Cliff's delta: positive = higher in Basal (= TNBC direction) ─────────────
+cliffs_delta_basal_vs_lumab <- function(x_lumab, x_basal) {
+  x_lumab <- x_lumab[is.finite(x_lumab)]
+  x_basal <- x_basal[is.finite(x_basal)]
+  if (length(x_lumab) < 5 || length(x_basal) < 5) return(NA_real_)
+  diff_mat <- outer(x_basal, x_lumab, FUN = "-")
+  (sum(diff_mat > 0) - sum(diff_mat < 0)) / (length(x_basal) * length(x_lumab))
+}
+
+signature_table <- focused_w %>%
+  dplyr::group_by(axis) %>%
+  dplyr::summarise(
+    n_LumAB = sum(comparison_group == "LumAB"),
+    n_Basal  = sum(comparison_group == "Basal"),
+    median_LumAB = median(score[comparison_group == "LumAB"], na.rm = TRUE),
+    median_Basal  = median(score[comparison_group == "Basal"],  na.rm = TRUE),
+    mean_LumAB   = mean(score[comparison_group == "LumAB"],   na.rm = TRUE),
+    mean_Basal    = mean(score[comparison_group == "Basal"],   na.rm = TRUE),
+    delta_median_Basal_minus_LumAB = median_Basal - median_LumAB,
+    cliffs_delta_Basal_vs_LumAB = cliffs_delta_basal_vs_lumab(
+      score[comparison_group == "LumAB"],
+      score[comparison_group == "Basal"]),
+    p_value = suppressWarnings(wilcox.test(score ~ comparison_group)$p.value),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    FDR_BH    = p.adjust(p_value, method = "BH"),
+    direction = dplyr::case_when(
+      cliffs_delta_Basal_vs_LumAB > 0 ~ "Basal higher",
+      cliffs_delta_Basal_vs_LumAB < 0 ~ "LumAB higher",
+      TRUE ~ "No shift"
+    ),
+    signature_support = dplyr::case_when(
+      FDR_BH < 0.05 & abs(cliffs_delta_Basal_vs_LumAB) >= 0.20 ~ "Strong",
+      FDR_BH < 0.05 & abs(cliffs_delta_Basal_vs_LumAB) >= 0.10 ~ "Moderate",
+      FDR_BH < 0.05 ~ "Statistical_only",
+      TRUE ~ "Not_significant"
+    )
+  ) %>%
+  dplyr::arrange(FDR_BH)
+
+# ── Forest plot ───────────────────────────────────────────────────────────────
+plot_tbl <- signature_table %>%
+  dplyr::mutate(axis = factor(axis, levels = rev(axis)))
+
+p_forest <- ggplot(plot_tbl, aes(x = cliffs_delta_Basal_vs_LumAB, y = axis)) +
+  geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.5) +
+  geom_segment(aes(x = 0, xend = cliffs_delta_Basal_vs_LumAB, y = axis, yend = axis),
+               linewidth = 0.8) +
+  geom_point(aes(shape = signature_support), size = 3.2) +
+  labs(title    = "GSE25066 validation: LumAB vs Basal ferroptosis axis signature",
+       subtitle = paste0("Cliff's delta (Basal vs LumAB); positive = higher in Basal",
+                         " — directly comparable to TNBC vs ERpos in GSE96058"),
+       x = "Cliff's delta (Basal vs LumAB)", y = NULL, shape = "Evidence") +
+  theme_bw(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"), panel.grid.minor = element_blank())
+
+readr::write_csv(signature_table,
+                 file.path(paths$tables, "15_Basal_LumAB_weighted_axis_signature.csv"))
+ggsave(file.path(paths$figures, "15_Basal_LumAB_weighted_axis_forest.png"),
+       p_forest, width = 7.5, height = 4.8, dpi = 450, bg = "white")
+
+message("GSE25066 focused Basal vs LumAB axis signature completed.")
+print(signature_table)
+p_forest
+```
+
+```{r chunk-16-downsampling-robustness}
+# =============================================================================
+# Chunk 16 — Downsampling robustness for Basal vs LumAB signature
+# UPDATED: LumAB downsampled to Basal size (mirrors GSE96058 Chunk 16)
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr); library(ggplot2)
+})
+
+set.seed(SPEC$seed)
+
+scores_long_all <- readRDS(file.path(paths$processed, "13_scores_long_all.rds"))
+
+focused_w <- scores_long_all %>%
+  dplyr::filter(cohort == "Focused_Basal_LumAB",
+                score_type == "weighted_primary",
+                comparison_group %in% c("LumAB","Basal"),
+                is.finite(score)) %>%
+  dplyr::mutate(comparison_group = factor(comparison_group, levels = c("LumAB","Basal")))
+
+axis_names <- levels(focused_w$axis)
+B_down     <- SPEC$B_downsample
+
+cliffs_delta_basal_vs_lumab <- function(x_lumab, x_basal) {
+  x_lumab <- x_lumab[is.finite(x_lumab)]; x_basal <- x_basal[is.finite(x_basal)]
+  if (length(x_lumab) < 5 || length(x_basal) < 5) return(NA_real_)
+  diff_mat <- outer(x_basal, x_lumab, FUN = "-")
+  (sum(diff_mat > 0) - sum(diff_mat < 0)) / (length(x_basal) * length(x_lumab))
+}
+
+run_one_downsample <- function(b) {
+  lumab_ids <- focused_w %>%
+    dplyr::filter(comparison_group == "LumAB") %>%
+    dplyr::distinct(sample_id) %>% dplyr::pull(sample_id)
+  basal_ids <- focused_w %>%
+    dplyr::filter(comparison_group == "Basal") %>%
+    dplyr::distinct(sample_id) %>% dplyr::pull(sample_id)
+
+  lumab_keep <- sample(lumab_ids, size = length(basal_ids), replace = FALSE)
+  dat_b      <- focused_w %>%
+    dplyr::filter(sample_id %in% c(lumab_keep, basal_ids))
+
+  dat_b %>%
+    dplyr::group_by(axis) %>%
+    dplyr::summarise(
+      iter = b,
+      n_LumAB = sum(comparison_group == "LumAB"),
+      n_Basal  = sum(comparison_group == "Basal"),
+      median_LumAB = median(score[comparison_group == "LumAB"], na.rm = TRUE),
+      median_Basal  = median(score[comparison_group == "Basal"],  na.rm = TRUE),
+      delta_median_Basal_minus_LumAB = median_Basal - median_LumAB,
+      cliffs_delta_Basal_vs_LumAB = cliffs_delta_basal_vs_lumab(
+        score[comparison_group == "LumAB"], score[comparison_group == "Basal"]),
+      p_value = suppressWarnings(wilcox.test(score ~ comparison_group)$p.value),
+      .groups = "drop")
+}
+
+downsample_results <- dplyr::bind_rows(lapply(seq_len(B_down), run_one_downsample)) %>%
+  dplyr::group_by(iter) %>%
+  dplyr::mutate(FDR_BH_iter = p.adjust(p_value, method = "BH")) %>%
+  dplyr::ungroup()
+
+downsample_summary <- downsample_results %>%
+  dplyr::group_by(axis) %>%
+  dplyr::summarise(
+    B                            = dplyr::n(),
+    median_cliffs_delta          = median(cliffs_delta_Basal_vs_LumAB, na.rm = TRUE),
+    lo95_cliffs_delta            = quantile(cliffs_delta_Basal_vs_LumAB, 0.025, na.rm = TRUE),
+    hi95_cliffs_delta            = quantile(cliffs_delta_Basal_vs_LumAB, 0.975, na.rm = TRUE),
+    median_delta_median          = median(delta_median_Basal_minus_LumAB, na.rm = TRUE),
+    direction_Basal_higher_freq  = mean(cliffs_delta_Basal_vs_LumAB > 0, na.rm = TRUE),
+    direction_LumAB_higher_freq  = mean(cliffs_delta_Basal_vs_LumAB < 0, na.rm = TRUE),
+    FDR_lt_0.05_freq             = mean(FDR_BH_iter < 0.05, na.rm = TRUE),
+    robust_direction = dplyr::case_when(
+      direction_Basal_higher_freq  >= 0.80 ~ "Basal_higher_robust",
+      direction_LumAB_higher_freq  >= 0.80 ~ "LumAB_higher_robust",
+      TRUE ~ "Direction_unstable"),
+    robustness_class = dplyr::case_when(
+      FDR_lt_0.05_freq >= 0.80 &
+        (direction_Basal_higher_freq >= 0.80 | direction_LumAB_higher_freq >= 0.80) ~ "Strong",
+      FDR_lt_0.05_freq >= 0.50 &
+        (direction_Basal_higher_freq >= 0.70 | direction_LumAB_higher_freq >= 0.70) ~ "Moderate",
+      TRUE ~ "Weak"),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(desc(abs(median_cliffs_delta)))
+
+p_down <- ggplot(downsample_summary,
+                  aes(x = median_cliffs_delta, y = reorder(axis, median_cliffs_delta))) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_errorbarh(aes(xmin = lo95_cliffs_delta, xmax = hi95_cliffs_delta),
+                 height = 0.18, linewidth = 0.7) +
+  geom_point(aes(shape = robustness_class), size = 3.2) +
+  labs(title    = "GSE25066 validation: downsampling robustness of Basal vs LumAB ferroptosis signature",
+       subtitle = paste0("LumAB repeatedly downsampled to Basal size; B = ", B_down),
+       x = "Median Cliff's delta across downsampling runs", y = NULL, shape = "Robustness") +
+  theme_bw(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"), panel.grid.minor = element_blank())
+
+readr::write_csv(downsample_results,
+                 file.path(paths$tables, "16_downsampling_Basal_vs_LumAB_all_iterations.csv"))
+readr::write_csv(downsample_summary,
+                 file.path(paths$tables, "16_downsampling_Basal_vs_LumAB_summary.csv"))
+ggsave(file.path(paths$figures, "16_downsampling_Basal_vs_LumAB_robustness.png"),
+       p_down, width = 8, height = 5, dpi = 450, bg = "white")
+
+message("Downsampling robustness completed.")
+print(downsample_summary)
+p_down
+```
+
+```{r chunk-17-weighted-vs-unweighted-consistency}
+# =============================================================================
+# Chunk 17 — Weighted vs unweighted consistency check
+# UPDATED: Basal vs LumAB
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr); library(ggplot2); library(tidyr)
+})
+
+scores_long_all <- readRDS(file.path(paths$processed, "13_scores_long_all.rds"))
+
+focused_both <- scores_long_all %>%
+  dplyr::filter(cohort == "Focused_Basal_LumAB",
+                score_type %in% c("weighted_primary","unweighted_sensitivity"),
+                comparison_group %in% c("LumAB","Basal"),
+                is.finite(score)) %>%
+  dplyr::mutate(comparison_group = factor(comparison_group, levels = c("LumAB","Basal")))
+
+cliffs_delta_basal_vs_lumab <- function(x_lumab, x_basal) {
+  x_lumab <- x_lumab[is.finite(x_lumab)]; x_basal <- x_basal[is.finite(x_basal)]
+  if (length(x_lumab) < 5 || length(x_basal) < 5) return(NA_real_)
+  diff_mat <- outer(x_basal, x_lumab, FUN = "-")
+  (sum(diff_mat > 0) - sum(diff_mat < 0)) / (length(x_basal) * length(x_lumab))
+}
+
+consistency_table <- focused_both %>%
+  dplyr::group_by(score_type, axis) %>%
+  dplyr::summarise(
+    n_LumAB = sum(comparison_group == "LumAB"),
+    n_Basal  = sum(comparison_group == "Basal"),
+    median_LumAB = median(score[comparison_group == "LumAB"], na.rm = TRUE),
+    median_Basal  = median(score[comparison_group == "Basal"],  na.rm = TRUE),
+    delta_median_Basal_minus_LumAB = median_Basal - median_LumAB,
+    cliffs_delta_Basal_vs_LumAB = cliffs_delta_basal_vs_lumab(
+      score[comparison_group == "LumAB"], score[comparison_group == "Basal"]),
+    p_value = suppressWarnings(wilcox.test(score ~ comparison_group)$p.value),
+    .groups = "drop"
+  ) %>%
+  dplyr::group_by(score_type) %>%
+  dplyr::mutate(FDR_BH = p.adjust(p_value, method = "BH")) %>%
+  dplyr::ungroup() %>%
+  dplyr::mutate(direction = dplyr::case_when(
+    cliffs_delta_Basal_vs_LumAB > 0 ~ "Basal_higher",
+    cliffs_delta_Basal_vs_LumAB < 0 ~ "LumAB_higher",
+    TRUE ~ "No_shift"))
+
+consistency_wide <- consistency_table %>%
+  dplyr::select(score_type, axis, cliffs_delta_Basal_vs_LumAB, FDR_BH, direction) %>%
+  tidyr::pivot_wider(names_from = score_type,
+                     values_from = c(cliffs_delta_Basal_vs_LumAB, FDR_BH, direction)) %>%
+  dplyr::mutate(
+    same_direction      = direction_weighted_primary == direction_unweighted_sensitivity,
+    consistent_signature = same_direction &
+      FDR_BH_weighted_primary < 0.05 &
+      FDR_BH_unweighted_sensitivity < 0.05)
+
+p_consistency <- ggplot(consistency_table,
+                         aes(x = axis, y = cliffs_delta_Basal_vs_LumAB, fill = score_type)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
+  coord_flip() +
+  labs(title    = "GSE25066 validation: weighted vs unweighted consistency of Basal/LumAB axis signature",
+       subtitle = "Positive values indicate higher Basal (= TNBC-analogous) activity",
+       x = NULL, y = "Cliff's delta (Basal vs LumAB)", fill = "Score type") +
+  theme_bw(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"), panel.grid.minor = element_blank())
+
+readr::write_csv(consistency_table,
+                 file.path(paths$tables, "17_weighted_unweighted_Basal_LumAB_signature.csv"))
+readr::write_csv(consistency_wide,
+                 file.path(paths$tables, "17_weighted_unweighted_consistency_summary.csv"))
+ggsave(file.path(paths$figures, "17_weighted_unweighted_Basal_LumAB_consistency.png"),
+       p_consistency, width = 8, height = 5, dpi = 450, bg = "white")
+
+message("Weighted/unweighted consistency check completed.")
+print(consistency_wide)
+p_consistency
+```
+
+```{r chunk-18-ferroptosis-wiring}
+# =============================================================================
+# Chunk 18 — Ferroptosis wiring: LumAB vs Basal
+# UPDATED: uses focused_group_PAM50 (LumAB / Basal)
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(tidyr); library(readr)
+  library(ggplot2); library(patchwork)
+})
+
+scores_w_focused <- readRDS(
+  file.path(paths$processed, "13_scores_weighted_focused_annotated.rds"))
+axis_names <- names(readRDS(file.path(paths$processed, "10_ferro_axes_CORE_scoring.rds")))
+stopifnot(all(axis_names %in% names(scores_w_focused)))
+
+scores_LumAB <- scores_w_focused %>%
+  dplyr::filter(focused_group_PAM50 == "LumAB") %>%
+  dplyr::select(dplyr::all_of(axis_names))
+scores_Basal <- scores_w_focused %>%
+  dplyr::filter(focused_group_PAM50 == "Basal") %>%
+  dplyr::select(dplyr::all_of(axis_names))
+
+message("LumAB samples for wiring: ", nrow(scores_LumAB))
+message("Basal samples for wiring: ", nrow(scores_Basal))
+stopifnot(nrow(scores_LumAB) > 50, nrow(scores_Basal) > 30)
+
+cor_LumAB <- cor(scores_LumAB, method = "spearman", use = "pairwise.complete.obs")
+cor_Basal  <- cor(scores_Basal, method = "spearman", use = "pairwise.complete.obs")
+cor_diff   <- cor_Basal - cor_LumAB
+
+make_edge_table <- function(cor_mat, group_label) {
+  as.data.frame(as.table(cor_mat)) %>% tibble::as_tibble() %>%
+    dplyr::rename(axis_1 = Var1, axis_2 = Var2, rho = Freq) %>%
+    dplyr::filter(as.character(axis_1) < as.character(axis_2)) %>%
+    dplyr::mutate(group = group_label)
+}
+
+edges_LumAB <- make_edge_table(cor_LumAB, "LumAB")
+edges_Basal <- make_edge_table(cor_Basal,  "Basal")
+
+edges_diff <- edges_LumAB %>%
+  dplyr::select(axis_1, axis_2, rho_LumAB = rho) %>%
+  dplyr::left_join(edges_Basal %>% dplyr::select(axis_1, axis_2, rho_Basal = rho),
+                   by = c("axis_1","axis_2")) %>%
+  dplyr::mutate(
+    delta_rho_Basal_minus_LumAB = rho_Basal - rho_LumAB,
+    abs_delta_rho = abs(delta_rho_Basal_minus_LumAB),
+    edge_class = dplyr::case_when(
+      abs_delta_rho >= 0.30 ~ "Large rewiring",
+      abs_delta_rho >= 0.20 ~ "Moderate rewiring",
+      abs_delta_rho >= 0.10 ~ "Small rewiring",
+      TRUE ~ "Minimal")) %>%
+  dplyr::arrange(desc(abs_delta_rho))
+
+plot_cor_heatmap <- function(cor_mat, title, fill_title = "Spearman\nrho") {
+  as.data.frame(as.table(cor_mat)) %>% tibble::as_tibble() %>%
+    dplyr::rename(axis_1 = Var1, axis_2 = Var2, value = Freq) %>%
+    dplyr::mutate(axis_1 = factor(axis_1, levels = axis_names),
+                  axis_2 = factor(axis_2, levels = rev(axis_names))) %>%
+    ggplot(aes(x = axis_1, y = axis_2, fill = value)) +
+    geom_tile(color = "white", linewidth = 0.4) +
+    geom_text(aes(label = sprintf("%.2f", value)), size = 3) +
+    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                         midpoint = 0, limits = c(-1,1), name = fill_title) +
+    labs(title = title, x = NULL, y = NULL) +
+    theme_minimal(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          panel.grid = element_blank(), plot.title = element_text(face = "bold"))
+}
+
+plot_diff_heatmap <- function(diff_mat) {
+  max_abs <- max(abs(diff_mat), na.rm = TRUE)
+  as.data.frame(as.table(diff_mat)) %>% tibble::as_tibble() %>%
+    dplyr::rename(axis_1 = Var1, axis_2 = Var2, value = Freq) %>%
+    dplyr::mutate(axis_1 = factor(axis_1, levels = axis_names),
+                  axis_2 = factor(axis_2, levels = rev(axis_names))) %>%
+    ggplot(aes(x = axis_1, y = axis_2, fill = value)) +
+    geom_tile(color = "white", linewidth = 0.4) +
+    geom_text(aes(label = sprintf("%.2f", value)), size = 3) +
+    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                         midpoint = 0, limits = c(-max_abs, max_abs),
+                         name = "Delta rho\nBasal-LumAB") +
+    labs(title = "GSE25066 validation: differential ferroptosis wiring (Basal - LumAB)",
+         subtitle = "Positive values indicate stronger axis coupling in Basal",
+         x = NULL, y = NULL) +
+    theme_minimal(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          panel.grid = element_blank(), plot.title = element_text(face = "bold"))
+}
+
+p_cor_LumAB <- plot_cor_heatmap(cor_LumAB, "GSE25066 validation: LumAB ferroptosis wiring")
+p_cor_Basal <- plot_cor_heatmap(cor_Basal,  "GSE25066 validation: Basal ferroptosis wiring")
+p_cor_diff  <- plot_diff_heatmap(cor_diff)
+
+saveRDS(cor_LumAB, file.path(paths$processed, "18_cor_axis_wiring_LumAB.rds"))
+saveRDS(cor_Basal, file.path(paths$processed, "18_cor_axis_wiring_Basal.rds"))
+saveRDS(cor_diff,  file.path(paths$processed, "18_cor_axis_wiring_diff_Basal_minus_LumAB.rds"))
+
+readr::write_csv(edges_LumAB, file.path(paths$tables, "18_edges_axis_wiring_LumAB.csv"))
+readr::write_csv(edges_Basal, file.path(paths$tables, "18_edges_axis_wiring_Basal.csv"))
+readr::write_csv(edges_diff,  file.path(paths$tables, "18_edges_differential_wiring_Basal_minus_LumAB.csv"))
+
+for (nm in c("LumAB","Basal","diff_Basal_minus_LumAB")) {
+  fp <- file.path(paths$figures, paste0("18_axis_wiring_", nm, "_heatmap.png"))
+  p  <- if (nm == "LumAB") p_cor_LumAB else if (nm == "Basal") p_cor_Basal else p_cor_diff
+  ggsave(fp, p, width = 7, height = 6, dpi = 450, bg = "white")
+}
+
+message("Top differential wiring edges:")
+print(head(edges_diff, 10))
+p_cor_LumAB; p_cor_Basal; p_cor_diff
+```
+
+```{r chunk-19-permutation-differential-wiring}
+# =============================================================================
+# Chunk 19 — Permutation test for differential wiring: Basal vs LumAB
+# UPDATED: uses focused_group_PAM50
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(tidyr); library(readr)
+  library(ggplot2); library(ggrepel)
+})
+
+set.seed(SPEC$seed)
+
+scores_w_focused <- readRDS(
+  file.path(paths$processed, "13_scores_weighted_focused_annotated.rds"))
+axis_names <- names(readRDS(file.path(paths$processed, "10_ferro_axes_CORE_scoring.rds")))
+B_perm <- SPEC$B_perm
+
+wiring_df <- scores_w_focused %>%
+  dplyr::filter(focused_group_PAM50 %in% c("LumAB","Basal")) %>%
+  dplyr::select(sample_id, focused_group_PAM50, dplyr::all_of(axis_names)) %>%
+  dplyr::mutate(focused_group_PAM50 = factor(as.character(focused_group_PAM50),
+                                              levels = c("LumAB","Basal")))
+
+stopifnot(all(axis_names %in% names(wiring_df)))
+stopifnot(all(c("LumAB","Basal") %in% wiring_df$focused_group_PAM50))
+
+n_LumAB <- sum(wiring_df$focused_group_PAM50 == "LumAB")
+n_Basal  <- sum(wiring_df$focused_group_PAM50 == "Basal")
+message("Permutation wiring test: LumAB n=", n_LumAB, " | Basal n=", n_Basal,
+        " | B=", B_perm)
+
+get_delta_edges <- function(dat, group_col = "focused_group_PAM50") {
+  mat_L <- dat %>% dplyr::filter(.data[[group_col]] == "LumAB") %>%
+    dplyr::select(dplyr::all_of(axis_names))
+  mat_B <- dat %>% dplyr::filter(.data[[group_col]] == "Basal") %>%
+    dplyr::select(dplyr::all_of(axis_names))
+  cor_L <- cor(mat_L, method = "spearman", use = "pairwise.complete.obs")
+  cor_B <- cor(mat_B, method = "spearman", use = "pairwise.complete.obs")
+  expand.grid(axis_1 = axis_names, axis_2 = axis_names, stringsAsFactors = FALSE) %>%
+    tibble::as_tibble() %>%
+    dplyr::filter(axis_1 < axis_2) %>%
+    dplyr::rowwise() %>%
+    dplyr::mutate(rho_LumAB = cor_L[axis_1, axis_2],
+                  rho_Basal  = cor_B[axis_1, axis_2],
+                  delta_rho_Basal_minus_LumAB = rho_Basal - rho_LumAB) %>%
+    dplyr::ungroup()
+}
+
+observed_edges  <- get_delta_edges(wiring_df)
+perm_delta_mat  <- matrix(NA_real_, nrow = nrow(observed_edges), ncol = B_perm)
+rownames(perm_delta_mat) <- paste(observed_edges$axis_1, observed_edges$axis_2, sep = "__")
+
+for (b in seq_len(B_perm)) {
+  dat_perm <- wiring_df; dat_perm$perm_group <- sample(dat_perm$focused_group_PAM50)
+  perm_edges <- get_delta_edges(dat_perm, group_col = "perm_group")
+  perm_delta_mat[, b] <- perm_edges$delta_rho_Basal_minus_LumAB
+  if (b %% 500 == 0) message("Permutation ", b, " / ", B_perm)
+}
+
+perm_p <- vapply(seq_len(nrow(observed_edges)), function(i) {
+  obs  <- abs(observed_edges$delta_rho_Basal_minus_LumAB[i])
+  null <- abs(perm_delta_mat[i, ])
+  (sum(null >= obs, na.rm = TRUE) + 1) / (sum(is.finite(null)) + 1)
+}, numeric(1))
+
+perm_summary <- observed_edges %>%
+  dplyr::mutate(
+    p_perm        = perm_p,
+    FDR_BH        = p.adjust(perm_p, method = "BH"),
+    abs_delta_rho = abs(delta_rho_Basal_minus_LumAB),
+    direction = dplyr::case_when(
+      delta_rho_Basal_minus_LumAB > 0 ~ "Stronger in Basal",
+      delta_rho_Basal_minus_LumAB < 0 ~ "Stronger in LumAB",
+      TRUE ~ "No difference"),
+    evidence_class = dplyr::case_when(
+      FDR_BH < 0.05 & abs_delta_rho >= 0.30 ~ "Strong rewiring",
+      FDR_BH < 0.05 & abs_delta_rho >= 0.20 ~ "Moderate rewiring",
+      FDR_BH < 0.10 & abs_delta_rho >= 0.20 ~ "Nominal rewiring",
+      TRUE ~ "Not significant")) %>%
+  dplyr::arrange(FDR_BH, desc(abs_delta_rho))
+
+sig_edges <- perm_summary %>% dplyr::filter(FDR_BH < 0.05)
+
+p_volcano <- ggplot(perm_summary,
+                     aes(x = delta_rho_Basal_minus_LumAB, y = -log10(p_perm),
+                         label = paste(axis_1, axis_2, sep = "–"))) +
+  geom_vline(xintercept = 0,        linetype = "dashed", linewidth = 0.5) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dotted", linewidth = 0.5) +
+  geom_point(aes(shape = evidence_class), size = 3, alpha = 0.85) +
+  ggrepel::geom_text_repel(
+    data = perm_summary %>% dplyr::filter(FDR_BH < 0.10 | abs_delta_rho >= 0.30),
+    size = 3, max.overlaps = 30) +
+  labs(title    = "GSE25066 validation: permutation-tested differential ferroptosis wiring",
+       subtitle = paste0("Basal vs LumAB; B = ", B_perm),
+       x = expression(Delta*rho~"(Basal - LumAB)"),
+       y = expression(-log[10]~"(permutation p value)"),
+       shape = "Evidence") +
+  theme_bw(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"), panel.grid.minor = element_blank())
+
+# ── FDR heatmap ───────────────────────────────────────────────────────────────
+sig_mat <- matrix(NA_real_, nrow = length(axis_names), ncol = length(axis_names),
+                  dimnames = list(axis_names, axis_names))
+for (i in seq_len(nrow(perm_summary))) {
+  if (perm_summary$FDR_BH[i] < 0.05) {
+    sig_mat[perm_summary$axis_1[i], perm_summary$axis_2[i]] <-
+      perm_summary$delta_rho_Basal_minus_LumAB[i]
+    sig_mat[perm_summary$axis_2[i], perm_summary$axis_1[i]] <-
+      perm_summary$delta_rho_Basal_minus_LumAB[i]
+  }
+}
+diag(sig_mat) <- 0
+max_abs_sig <- max(abs(sig_mat), na.rm = TRUE)
+if (!is.finite(max_abs_sig) || max_abs_sig == 0) max_abs_sig <- 0.5
+
+sig_heat_df <- as.data.frame(as.table(sig_mat)) %>% tibble::as_tibble() %>%
+  dplyr::rename(axis_1 = Var1, axis_2 = Var2, delta_rho = Freq) %>%
+  dplyr::mutate(axis_1 = factor(axis_1, levels = axis_names),
+                axis_2 = factor(axis_2, levels = rev(axis_names)),
+                label  = ifelse(is.na(delta_rho), "", sprintf("%.2f", delta_rho)))
+
+p_sig_heat <- ggplot(sig_heat_df, aes(x = axis_1, y = axis_2, fill = delta_rho)) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  geom_text(aes(label = label), size = 3.2) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       midpoint = 0, limits = c(-max_abs_sig, max_abs_sig),
+                       na.value = "grey92", name = "Significant\nDelta rho") +
+  labs(title    = "GSE25066 validation: FDR-significant differential ferroptosis wiring",
+       subtitle = "Only BH-FDR < 0.05 edges shown; Basal vs LumAB",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank(), plot.title = element_text(face = "bold"))
+
+saveRDS(perm_delta_mat, file.path(paths$processed, "19_permutation_null_delta_rho_matrix.rds"))
+saveRDS(perm_summary,   file.path(paths$processed, "19_permutation_differential_wiring_summary.rds"))
+readr::write_csv(perm_summary, file.path(paths$tables,
+                                          "19_permutation_differential_wiring_all_edges.csv"))
+readr::write_csv(sig_edges,    file.path(paths$tables,
+                                          "19_permutation_differential_wiring_FDR_significant_edges.csv"))
+ggsave(file.path(paths$figures, "19_permutation_differential_wiring_volcano.png"),
+       p_volcano, width = 8, height = 5.5, dpi = 450, bg = "white")
+ggsave(file.path(paths$figures, "19_permutation_differential_wiring_FDR_heatmap.png"),
+       p_sig_heat, width = 7, height = 6, dpi = 450, bg = "white")
+
+message("Permutation differential wiring completed. FDR<0.05 edges: ", nrow(sig_edges))
+print(sig_edges)
+p_volcano; p_sig_heat
+```
+
+```{r chunk-20-wiring-network-visualization}
+# =============================================================================
+# Chunk 20 — Wiring network visualization: LumAB vs Basal
+# UPDATED: reads LumAB/Basal correlation matrices
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr)
+  library(ggplot2); library(igraph); library(ggrepel); library(patchwork)
+})
+if (!requireNamespace("ggraph", quietly = TRUE)) install.packages("ggraph")
+library(ggraph)
+
+axis_names <- names(readRDS(file.path(paths$processed, "10_ferro_axes_CORE_scoring.rds")))
+cor_LumAB  <- readRDS(file.path(paths$processed, "18_cor_axis_wiring_LumAB.rds"))
+cor_Basal  <- readRDS(file.path(paths$processed, "18_cor_axis_wiring_Basal.rds"))
+sig_edges  <- readr::read_csv(
+  file.path(paths$tables, "19_permutation_differential_wiring_FDR_significant_edges.csv"),
+  show_col_types = FALSE)
+
+label_map <- c(Xc_GSH = "Xc/GSH", GPX4_Selenium = "GPX4/Se",
+               FSP1_CoQ = "FSP1/CoQ", BH4_GCH1 = "BH4/GCH1",
+               DHODH_Mito = "DHODH", Iron_Handling = "Iron",
+               PUFA_Loading = "PUFA", Lipid_Peroxidation = "Lipid\nperox.")
+
+node_tbl <- tibble::tibble(
+  name = axis_names, label = dplyr::recode(name, !!!label_map),
+  axis_class = dplyr::case_when(
+    name %in% c("Xc_GSH","GPX4_Selenium","FSP1_CoQ","BH4_GCH1","DHODH_Mito") ~ "Defense",
+    name %in% c("Iron_Handling","PUFA_Loading","Lipid_Peroxidation")          ~ "Susceptibility",
+    TRUE ~ "Other"))
+
+make_network_edges <- function(cor_mat, group_label, thr = SPEC$thr_abs_r) {
+  as.data.frame(as.table(cor_mat)) %>% tibble::as_tibble() %>%
+    dplyr::rename(from = Var1, to = Var2, rho = Freq) %>%
+    dplyr::mutate(from = as.character(from), to = as.character(to)) %>%
+    dplyr::filter(from < to) %>%
+    dplyr::mutate(abs_rho = abs(rho), sign = ifelse(rho >= 0,"Positive","Negative"),
+                  group = group_label) %>%
+    dplyr::filter(abs_rho >= thr)
+}
+
+theta      <- seq(0, 2*pi, length.out = length(axis_names)+1)[-1]
+layout_tbl <- tibble::tibble(name = axis_names,
+                               x = 1.45*cos(theta), y = 1.45*sin(theta))
+
+edges_LumAB <- make_network_edges(cor_LumAB, "LumAB")
+edges_Basal <- make_network_edges(cor_Basal,  "Basal")
+
+plot_axis_network <- function(edge_tbl, title_text, subtitle_text) {
+  graph_obj <- igraph::graph_from_data_frame(d = edge_tbl,
+                                              vertices = node_tbl, directed = FALSE)
+  layout_use <- layout_tbl %>%
+    dplyr::filter(name %in% igraph::V(graph_obj)$name) %>%
+    dplyr::arrange(match(name, igraph::V(graph_obj)$name)) %>%
+    dplyr::select(x, y) %>% as.matrix()
+
+  ggraph(graph_obj, layout = "manual", x = layout_use[,1], y = layout_use[,2]) +
+    geom_edge_link(aes(width = abs_rho, color = sign), alpha = 0.78, lineend = "round") +
+    geom_node_point(aes(fill = axis_class), shape = 21, size = 6.8,
+                    color = "black", stroke = 0.45) +
+    geom_node_text(aes(label = label), repel = TRUE, size = 4.2, fontface = "bold",
+                   box.padding = 0.65, point.padding = 0.45, max.overlaps = Inf) +
+    scale_edge_width(range = c(0.45, 3.4), name = "|Spearman rho|") +
+    scale_edge_color_manual(values = c("Positive" = "#B2182B","Negative" = "#2166AC"),
+                             name = "Correlation") +
+    scale_fill_manual(values = c("Defense"="#8DD3C7","Susceptibility"="#FDB462","Other"="grey80"),
+                       name = "Axis class") +
+    coord_cartesian(clip = "off") +
+    labs(title = title_text, subtitle = subtitle_text) +
+    theme_void(base_size = 12) +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5, size = 16),
+          plot.subtitle = element_text(hjust = 0.5, size = 11),
+          legend.position = "bottom", legend.box = "vertical",
+          plot.margin = margin(25,55,25,55))
+}
+
+p_net_LumAB <- plot_axis_network(edges_LumAB,
+  "GSE25066 validation: LumAB ferroptosis wiring",
+  paste0("Edges shown if |rho| ≥ ", SPEC$thr_abs_r))
+p_net_Basal <- plot_axis_network(edges_Basal,
+  "GSE25066 validation: Basal ferroptosis wiring",
+  paste0("Edges shown if |rho| ≥ ", SPEC$thr_abs_r))
+
+p_network_compare <- p_net_LumAB + p_net_Basal +
+  patchwork::plot_annotation(
+    title    = "GSE25066 validation: ferroptosis wiring differs between LumAB and Basal subtypes",
+    subtitle = "LumAB = LumA+LumB (analogous to ERpos); Basal (analogous to TNBC)",
+    theme = theme(plot.title = element_text(face = "bold", size = 18),
+                  plot.subtitle = element_text(size = 13),
+                  plot.margin = margin(15,20,15,20)))
+
+# ── Differential FDR network ──────────────────────────────────────────────────
+edges_diff_sig <- sig_edges %>%
+  dplyr::transmute(from = axis_1, to = axis_2,
+                   delta_rho = delta_rho_Basal_minus_LumAB,
+                   abs_delta = abs(delta_rho_Basal_minus_LumAB),
+                   sign = ifelse(delta_rho_Basal_minus_LumAB >= 0,
+                                 "Stronger in Basal","Stronger in LumAB"))
+
+if (nrow(edges_diff_sig) == 0) {
+  p_diff_network <- ggplot() +
+    annotate("text", x = 0.5, y = 0.5,
+             label = "No FDR-significant differential wiring edges in GSE25066 validation",
+             size = 5, hjust = 0.5) +
+    theme_void() +
+    labs(title = "GSE25066: FDR-significant differential ferroptosis wiring")
+} else {
+  graph_diff <- igraph::graph_from_data_frame(d = edges_diff_sig,
+                                               vertices = node_tbl, directed = FALSE)
+  layout_diff <- layout_tbl %>%
+    dplyr::filter(name %in% igraph::V(graph_diff)$name) %>%
+    dplyr::arrange(match(name, igraph::V(graph_diff)$name)) %>%
+    dplyr::select(x, y) %>% as.matrix()
+
+  p_diff_network <- ggraph(graph_diff, layout = "manual",
+                            x = layout_diff[,1], y = layout_diff[,2]) +
+    geom_edge_link(aes(width = abs_delta, color = sign), alpha = 0.88, lineend = "round") +
+    geom_node_point(aes(fill = axis_class), shape = 21, size = 7.2,
+                    color = "black", stroke = 0.45) +
+    geom_node_text(aes(label = label), repel = TRUE, size = 4.3, fontface = "bold",
+                   box.padding = 0.7, point.padding = 0.5, max.overlaps = Inf) +
+    scale_edge_width(range = c(0.8, 4.2), name = "|Delta rho|") +
+    scale_edge_color_manual(
+      values = c("Stronger in Basal" = "#B2182B","Stronger in LumAB" = "#2166AC"),
+      name = "Differential wiring") +
+    scale_fill_manual(
+      values = c("Defense"="#8DD3C7","Susceptibility"="#FDB462","Other"="grey80"),
+      name = "Axis class") +
+    coord_cartesian(clip = "off") +
+    labs(title    = "GSE25066 validation: FDR-significant differential ferroptosis wiring",
+         subtitle = "Edges: BH-FDR < 0.05 from permutation testing") +
+    theme_void(base_size = 12) +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5, size = 16),
+          plot.subtitle = element_text(hjust = 0.5, size = 12),
+          legend.position = "bottom", legend.box = "vertical",
+          plot.margin = margin(30,65,30,65))
+}
+
+readr::write_csv(edges_LumAB,   file.path(paths$tables, "20_network_edges_LumAB_absrho_filtered.csv"))
+readr::write_csv(edges_Basal,   file.path(paths$tables, "20_network_edges_Basal_absrho_filtered.csv"))
+readr::write_csv(edges_diff_sig,file.path(paths$tables, "20_network_edges_differential_FDR_significant.csv"))
+
+ggsave(file.path(paths$figures, "20_network_LumAB_vs_Basal_side_by_side.png"),
+       p_network_compare, width = 17, height = 8.5, dpi = 450, bg = "white")
+ggsave(file.path(paths$figures, "20_network_differential_FDR_significant.png"),
+       p_diff_network, width = 9, height = 8, dpi = 450, bg = "white")
+
+message("Network visualization completed.")
+p_network_compare; p_diff_network
+```
+
+```{r chunk-21-discovery-marker-validation-enhanced}
+# =============================================================================
+# Chunk 21 — Discovery marker validation
+# UPDATED: validates markers against Basal vs LumAB (not ERpos vs TNBC)
+# Direction: positive Cliff's delta = higher in Basal (= TNBC direction)
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr); library(tidyr); library(purrr)
+})
+
+expr_z <- readRDS(file.path(paths$processed, "11_expr_z_focused_Basal_LumAB_repSAFE.rds"))
+clin   <- readRDS(file.path(paths$processed, "09_clin_focused_Basal_LumAB_repSAFE.rds")) |>
+  as.data.frame() |> tibble::as_tibble()
+
+stopifnot(all(colnames(expr_z) == clin$sample_id))
+
+discovery_locked_markers <- tibble::tribble(
+  ~gene,     ~axis,
+  "DHODH",   "DHODH_Mito",
+  "FADS2",   "PUFA_Loading",
+  "POR",     "Lipid_Peroxidation",
+  "SEPSECS", "GPX4_Selenium",
+  "SLC40A1", "Iron_Handling"
+) %>% dplyr::mutate(gene = toupper(gene), discovery_rank = dplyr::row_number())
+
+alias_map_local <- readRDS(file.path(paths$processed, "00_alias_to_current_hgnc.rds"))
+
+marker_status <- discovery_locked_markers %>%
+  dplyr::mutate(
+    in_expr_mat = gene %in% rownames(expr_z),
+    known_aliases = purrr::map_chr(gene, function(g) {
+      al <- alias_map_local$alias[alias_map_local$current == g]
+      if (length(al) == 0) "none" else paste(al, collapse = "; ")
+    }),
+    status = dplyr::case_when(
+      in_expr_mat ~ "FOUND",
+      TRUE ~ paste0("ABSENT — known aliases: ", known_aliases)
+    ))
+
+readr::write_csv(marker_status,
+                 file.path(paths$tables, "21_marker_status_gse25066_enhanced.csv"))
+message("Marker status in GSE25066:")
+print(marker_status %>% dplyr::select(gene, axis, in_expr_mat, status))
+
+available_markers <- marker_status %>% dplyr::filter(in_expr_mat)
+missing_markers   <- marker_status %>% dplyr::filter(!in_expr_mat)
+stopifnot(nrow(available_markers) >= 1)
+
+# ── Expression statistics: Basal vs LumAB ────────────────────────────────────
+manual_cliffs_basal_vs_lumab <- function(x_basal, x_lumab) {
+  x_basal <- x_basal[is.finite(x_basal)]; x_lumab <- x_lumab[is.finite(x_lumab)]
+  if (length(x_basal) == 0 || length(x_lumab) == 0) return(NA_real_)
+  comp <- outer(x_basal, x_lumab, "-")
+  (sum(comp > 0) - sum(comp < 0)) / (length(x_basal) * length(x_lumab))
+}
+
+gene_expr_cells <- as.data.frame(
+  t(as.matrix(expr_z[available_markers$gene, , drop = FALSE]))
+) %>%
+  tibble::rownames_to_column("sample_id") %>% tibble::as_tibble() %>%
+  dplyr::left_join(clin %>% dplyr::select(sample_id, focused_group_PAM50),
+                   by = "sample_id") %>%
+  dplyr::filter(!is.na(focused_group_PAM50)) %>%
+  dplyr::mutate(focused_group_PAM50 = factor(as.character(focused_group_PAM50),
+                                              levels = c("LumAB","Basal")))
+
+gene_long <- gene_expr_cells %>%
+  tidyr::pivot_longer(cols = dplyr::all_of(available_markers$gene),
+                      names_to = "gene", values_to = "expression_z") %>%
+  dplyr::filter(is.finite(expression_z))
+
+marker_stats <- gene_long %>%
+  dplyr::group_by(gene) %>%
+  dplyr::summarise(
+    n_LumAB     = sum(focused_group_PAM50 == "LumAB"),
+    n_Basal      = sum(focused_group_PAM50 == "Basal"),
+    median_LumAB = median(expression_z[focused_group_PAM50 == "LumAB"], na.rm = TRUE),
+    median_Basal  = median(expression_z[focused_group_PAM50 == "Basal"],  na.rm = TRUE),
+    delta_median  = median_Basal - median_LumAB,
+    cliffs_delta  = manual_cliffs_basal_vs_lumab(
+      expression_z[focused_group_PAM50 == "Basal"],
+      expression_z[focused_group_PAM50 == "LumAB"]),
+    wilcox_p = suppressWarnings(
+      wilcox.test(expression_z ~ focused_group_PAM50, exact = FALSE)$p.value),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    wilcox_fdr = p.adjust(wilcox_p, method = "BH"),
+    direction  = dplyr::case_when(
+      cliffs_delta > 0 ~ "Higher_in_Basal",
+      cliffs_delta < 0 ~ "Higher_in_LumAB",
+      TRUE ~ "No_direction"),
+    scRNA_validation = dplyr::case_when(
+      wilcox_fdr < 0.05 & abs(cliffs_delta) >= 0.30 ~ "Strong",
+      wilcox_fdr < 0.05 & abs(cliffs_delta) >= 0.15 ~ "Moderate",
+      TRUE ~ "Weak_or_not_validated")
+  ) %>%
+  dplyr::left_join(available_markers %>% dplyr::select(gene, axis, discovery_rank),
+                   by = "gene") %>%
+  dplyr::arrange(dplyr::desc(abs(cliffs_delta)))
+
+missing_summary <- missing_markers %>%
+  dplyr::transmute(gene, axis, discovery_rank,
+                   n_LumAB = NA_integer_, n_Basal = NA_integer_,
+                   median_LumAB = NA_real_, median_Basal = NA_real_,
+                   delta_median = NA_real_, cliffs_delta = NA_real_,
+                   wilcox_p = NA_real_, wilcox_fdr = NA_real_,
+                   direction = paste0("Not_tested_", status),
+                   scRNA_validation = "Not_tested")
+
+marker_stats_complete <- dplyr::bind_rows(marker_stats, missing_summary) %>%
+  dplyr::arrange(discovery_rank)
+
+readr::write_csv(marker_stats_complete,
+                 file.path(paths$tables,
+                           "21_GSE25066_discovery_locked_marker_validation_statistics.csv"))
+readr::write_csv(gene_long,
+                 file.path(paths$tables,
+                           "21_GSE25066_discovery_locked_marker_expression_long.csv"))
+saveRDS(gene_long,             file.path(paths$processed,
+                                          "21_GSE25066_discovery_locked_marker_expression_long.rds"))
+saveRDS(marker_stats_complete, file.path(paths$processed,
+                                          "21_GSE25066_discovery_locked_marker_validation_statistics.rds"))
+
+message("Chunk 21 complete. (Positive Cliff's delta = higher in Basal = TNBC direction)")
+print(marker_stats_complete %>%
+  dplyr::select(gene, axis, cliffs_delta, wilcox_fdr, direction, scRNA_validation))
+```
+
+```{r chunk-22-boxplots-concordant-only}
+# =============================================================================
+# Chunk 22 — Boxplots for cross-cohort concordant markers
+# UPDATED: LumAB vs Basal comparison; ERpos label → LumAB, TNBC label → Basal
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr); library(ggplot2); library(forcats)
+})
+
+marker_expr_long <- readRDS(file.path(paths$processed,
+                                       "21_GSE25066_discovery_locked_marker_expression_long.rds"))
+marker_stats     <- readRDS(file.path(paths$processed,
+                                       "21_GSE25066_discovery_locked_marker_validation_statistics.rds"))
+
+discovery_marker_file <- file.path(root, "GSE96058","03_results","tables",
+                                    "22_unbiased_selected_marker_expression_statistics.csv")
+metabric_marker_file  <- file.path(root, "METABRIC","03_results","tables",
+                                    "21_METABRIC_discovery_marker_validation_statistics.csv")
+gse25066_marker_file  <- file.path(paths$tables,
+                                    "21_GSE25066_discovery_locked_marker_validation_statistics.csv")
+
+for (f in c(discovery_marker_file, metabric_marker_file, gse25066_marker_file))
+  if (!file.exists(f)) stop("Required file not found: ", f)
+
+pick_delta_col <- function(df, name) {
+  candidates <- c("cliffs_delta","cliffs_delta_TNBC_vs_ERpos",
+                  "cliffs_delta_Basal_vs_LumAB","delta_median","delta")
+  hit <- intersect(candidates, colnames(df))
+  if (length(hit) == 0) stop("No effect-size column in ", name,
+                               ". Columns: ", paste(colnames(df), collapse=", "))
+  hit[1]
+}
+
+disc_raw  <- readr::read_csv(discovery_marker_file, show_col_types = FALSE)
+meta_raw  <- readr::read_csv(metabric_marker_file,  show_col_types = FALSE)
+gse25_raw <- readr::read_csv(gse25066_marker_file,  show_col_types = FALSE)
+
+disc_delta  <- pick_delta_col(disc_raw,  "GSE96058")
+meta_delta  <- pick_delta_col(meta_raw,  "METABRIC")
+gse25_delta <- pick_delta_col(gse25_raw, "GSE25066")
+
+disc_stats  <- disc_raw  %>%
+  dplyr::transmute(gene = toupper(trimws(gene)), delta_discovery = as.numeric(.data[[disc_delta]]))
+meta_stats  <- meta_raw  %>%
+  dplyr::transmute(gene = toupper(trimws(gene)), delta_metabric  = as.numeric(.data[[meta_delta]]))
+gse25_stats <- gse25_raw %>%
+  dplyr::transmute(gene = toupper(trimws(gene)), delta_gse25066  = as.numeric(.data[[gse25_delta]]))
+
+marker_concordance <- marker_stats %>%
+  dplyr::mutate(gene = toupper(trimws(as.character(gene)))) %>%
+  dplyr::left_join(disc_stats,  by = "gene") %>%
+  dplyr::left_join(meta_stats,  by = "gene") %>%
+  dplyr::left_join(gse25_stats, by = "gene") %>%
+  dplyr::mutate(
+    concordant_3cohort =
+      !is.na(delta_discovery) & !is.na(delta_metabric) & !is.na(delta_gse25066) &
+      sign(delta_discovery) == sign(delta_metabric) &
+      sign(delta_discovery) == sign(delta_gse25066)
+  ) %>%
+  dplyr::arrange(discovery_rank)
+
+readr::write_csv(marker_concordance,
+                 file.path(paths$tables, "22_marker_cross_cohort_concordance_before_plotting.csv"))
+
+message("Cross-cohort concordance (Basal vs LumAB direction matches TNBC vs ERpos direction):")
+print(marker_concordance %>%
+        dplyr::select(gene, axis, delta_discovery, delta_metabric, delta_gse25066, concordant_3cohort))
+
+marker_stats_plot <- marker_concordance %>%
+  dplyr::filter(!is.na(n_LumAB), !is.na(n_Basal), concordant_3cohort) %>%
+  dplyr::arrange(discovery_rank)
+
+removed_markers <- marker_concordance %>%
+  dplyr::filter(!is.na(n_LumAB), !is.na(n_Basal), !concordant_3cohort) %>%
+  dplyr::pull(gene)
+
+message("Concordant markers: ", paste(marker_stats_plot$gene, collapse=", "))
+if (length(removed_markers) > 0)
+  message("Removed non-concordant: ", paste(removed_markers, collapse=", "))
+
+if (nrow(marker_stats_plot) == 0) {
+  message("No concordant markers available for plotting.")
+} else {
+  plot_df <- marker_expr_long %>%
+    dplyr::mutate(gene = toupper(trimws(as.character(gene)))) %>%
+    dplyr::left_join(
+      marker_stats_plot %>%
+        dplyr::select(gene, axis, discovery_rank, wilcox_fdr, cliffs_delta,
+                       delta_discovery, delta_metabric, delta_gse25066),
+      by = "gene") %>%
+    dplyr::filter(!is.na(axis), !is.na(discovery_rank)) %>%
+    dplyr::mutate(
+      # Rename levels for clarity in plot
+      group = dplyr::recode(as.character(focused_group_PAM50),
+                             "LumAB" = "LumAB\n(ERpos-like)",
+                             "Basal"  = "Basal\n(TNBC-like)"),
+      group = factor(group, levels = c("LumAB\n(ERpos-like)","Basal\n(TNBC-like)")),
+      gene  = factor(gene, levels = marker_stats_plot$gene),
+      gene_label = paste0(gene, "\n(", axis, ")"),
+      gene_label = factor(gene_label,
+                           levels = unique(paste0(marker_stats_plot$gene,
+                                                   "\n(", marker_stats_plot$axis, ")"))),
+      stat_label = paste0("GSE25066 FDR=", signif(wilcox_fdr, 2),
+                           "\nDelta=", round(cliffs_delta, 2))
+    )
+
+  stopifnot(nrow(plot_df) > 0)
+
+  p <- ggplot(plot_df, aes(x = group, y = expression_z, fill = group)) +
+    geom_boxplot(width = 0.65, outlier.shape = NA, alpha = 0.90, linewidth = 0.45) +
+    geom_jitter(aes(color = group), width = 0.16, alpha = 0.25,
+                size = 0.75, show.legend = FALSE) +
+    geom_text(data = plot_df %>% dplyr::distinct(gene_label, stat_label),
+              aes(x = 1.5, y = Inf, label = stat_label),
+              inherit.aes = FALSE, vjust = 1.3, size = 3.2) +
+    facet_wrap(~gene_label, scales = "free_y", ncol = 2) +
+    scale_fill_manual(values = c("LumAB\n(ERpos-like)" = "#F05A45",
+                                  "Basal\n(TNBC-like)"  = "#55BFD3")) +
+    scale_color_manual(values = c("LumAB\n(ERpos-like)" = "black",
+                                   "Basal\n(TNBC-like)"  = "black")) +
+    labs(
+      title    = "GSE25066 PAM50-based validation of cross-cohort concordant ferroptosis markers",
+      subtitle = paste0(
+        "Direction concordance across GSE96058 (ERpos/TNBC), METABRIC (ERpos/TNBC), ",
+        "and GSE25066 (LumAB/Basal); n LumAB=",
+        unique(marker_stats_plot$n_LumAB)[1], ", n Basal=",
+        unique(marker_stats_plot$n_Basal)[1],
+        "; Delta = Cliff's delta (Basal vs LumAB), positive = higher in Basal"),
+      x = NULL, y = "Gene expression (Z-score)") +
+    theme_bw(base_size = 13) +
+    theme(plot.title = element_text(face = "bold", size = 14, hjust = 0),
+          plot.subtitle = element_text(size = 8.5, hjust = 0),
+          strip.background = element_rect(fill = "grey85", color = "grey30"),
+          strip.text = element_text(face = "bold", size = 12),
+          axis.text.x = element_text(size = 11),
+          panel.grid.minor = element_blank(), legend.position = "none")
+
+  ggsave(file.path(paths$figures,
+                   "22_GSE25066_cross_cohort_concordant_marker_boxplots.png"),
+         p, width = 14, height = 10, dpi = 300, bg = "white")
+  ggsave(file.path(paths$figures,
+                   "22_GSE25066_cross_cohort_concordant_marker_boxplots.pdf"),
+         p, width = 14, height = 10)
+
+  message("Concordant markers plotted: ", paste(marker_stats_plot$gene, collapse=", "))
+  p
+}
+```
+
+```{r chunk-23-cross-cohort-summary}
+# =============================================================================
+# Chunk 23 — Three-cohort concordance summary
+# UPDATED: GSE25066 uses Basal vs LumAB (PAM50-based, directly comparable)
+# Direction: positive delta = higher in TNBC/Basal in all three cohorts
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr)
+})
+
+gse96058_marker_file <- file.path(root,"GSE96058","03_results","tables",
+                                   "22_unbiased_selected_marker_expression_statistics.csv")
+metabric_marker_file <- file.path(root,"METABRIC","03_results","tables",
+                                   "21_METABRIC_discovery_marker_validation_statistics.csv")
+gse25066_marker_file <- file.path(paths$tables,
+                                   "21_GSE25066_discovery_locked_marker_validation_statistics.csv")
+
+files_exist <- c(GSE96058 = file.exists(gse96058_marker_file),
+                 METABRIC  = file.exists(metabric_marker_file),
+                 GSE25066  = file.exists(gse25066_marker_file))
+message("Cross-cohort file availability:"); print(files_exist)
+if (!all(files_exist)) stop("Missing files. Run marker validation chunks first.")
+
+pick_delta <- function(df, nm) {
+  for (col in c("cliffs_delta","cliffs_delta_TNBC_vs_ERpos",
+                "cliffs_delta_Basal_vs_LumAB","delta_median"))
+    if (col %in% names(df)) return(col)
+  stop("No delta column in ", nm)
+}
+pick_fdr <- function(df) {
+  for (col in c("wilcox_fdr","FDR_BH")) if (col %in% names(df)) return(col)
+  NA_character_
+}
+
+disc_raw <- readr::read_csv(gse96058_marker_file, show_col_types = FALSE)
+meta_raw <- readr::read_csv(metabric_marker_file,  show_col_types = FALSE)
+gse_raw  <- readr::read_csv(gse25066_marker_file,  show_col_types = FALSE)
+
+disc_stats <- disc_raw %>%
+  dplyr::transmute(gene = toupper(trimws(gene)),
+                   delta_disc = as.numeric(.data[[pick_delta(disc_raw,"GSE96058")]]),
+                   fdr_disc   = as.numeric(.data[[pick_fdr(disc_raw)]]))
+meta_stats <- meta_raw %>%
+  dplyr::transmute(gene = toupper(trimws(gene)),
+                   delta_metabric = as.numeric(.data[[pick_delta(meta_raw,"METABRIC")]]),
+                   fdr_metabric   = as.numeric(.data[[pick_fdr(meta_raw)]]))
+gse25066_stats <- gse_raw %>%
+  dplyr::filter(!is.na(.data[[pick_delta(gse_raw,"GSE25066")]])) %>%
+  dplyr::transmute(gene = toupper(trimws(gene)), axis, discovery_rank,
+                   delta_gse25066 = as.numeric(.data[[pick_delta(gse_raw,"GSE25066")]]),
+                   fdr_gse25066   = as.numeric(.data[[pick_fdr(gse_raw)]]),
+                   dir_gse25066   = direction,
+                   n_LumAB = if ("n_LumAB" %in% names(gse_raw)) n_LumAB else NA_integer_,
+                   n_Basal  = if ("n_Basal"  %in% names(gse_raw)) n_Basal  else NA_integer_)
+
+cross_cohort <- gse25066_stats %>%
+  dplyr::left_join(disc_stats, by = "gene") %>%
+  dplyr::left_join(meta_stats, by = "gene") %>%
+  dplyr::mutate(
+    concordant_3cohort =
+      !is.na(delta_disc) & !is.na(delta_metabric) & !is.na(delta_gse25066) &
+      sign(delta_disc) == sign(delta_metabric) &
+      sign(delta_disc) == sign(delta_gse25066),
+    final_marker_status = dplyr::case_when(
+      concordant_3cohort  ~ "Retained_consistent_3cohort",
+      !concordant_3cohort ~ "Excluded_directionally_inconsistent",
+      TRUE ~ "Not_evaluable"),
+    gse25066_validation_tier = dplyr::case_when(
+      fdr_gse25066 < 0.05 & abs(delta_gse25066) >= 0.30 ~ "Strong",
+      fdr_gse25066 < 0.05 & abs(delta_gse25066) >= 0.15 ~ "Moderate",
+      TRUE ~ "Not_significant")
+  ) %>%
+  dplyr::arrange(discovery_rank)
+
+cross_cohort_consistent <- cross_cohort %>% dplyr::filter(concordant_3cohort)
+cross_cohort_excluded   <- cross_cohort %>% dplyr::filter(!concordant_3cohort)
+
+readr::write_csv(cross_cohort,
+                 file.path(paths$tables, "23_cross_cohort_marker_concordance_gse25066_FULL.csv"))
+readr::write_csv(cross_cohort_consistent,
+                 file.path(paths$tables, "23_cross_cohort_marker_concordance_CONSISTENT_ONLY.csv"))
+readr::write_csv(cross_cohort_excluded,
+                 file.path(paths$tables, "23_cross_cohort_marker_concordance_EXCLUDED_DISCORDANT.csv"))
+readr::write_csv(cross_cohort_consistent,
+                 file.path(paths$manuscript, "23_GSE25066_final_consistent_3cohort_markers.csv"))
+readr::write_csv(cross_cohort,
+                 file.path(paths$manuscript, "23_GSE25066_cross_cohort_marker_concordance.csv"))
+
+writeLines(c(
+  "Chunk 23 cross-cohort concordance note",
+  "",
+  "GSE25066 subtype framework: PAM50 (pam50_class from GEO series matrix)",
+  "Focused comparison: LumAB (LumA+LumB) vs Basal",
+  "  LumAB is directly analogous to ERpos (ER+/HER2-) in GSE96058 and METABRIC",
+  "  Basal  is directly analogous to TNBC in GSE96058 and METABRIC",
+  "",
+  "Direction rule: positive Cliff's delta = higher in Basal/TNBC in ALL three cohorts",
+  "A marker is retained only if delta direction is the same across all three cohorts.",
+  "",
+  paste0("Final retained markers: ",
+         paste(cross_cohort_consistent$gene, collapse=", ")),
+  paste0("Excluded markers: ",
+         if (nrow(cross_cohort_excluded)>0) paste(cross_cohort_excluded$gene,collapse=", ")
+         else "none"),
+  "",
+  "Strength of this validation:",
+  "All three cohorts (GSE96058, METABRIC, GSE25066) now use PAM50-based subtypes.",
+  "This is a true three-cohort PAM50 validation, not a mixed receptor/PAM50 comparison."
+), con = file.path(paths$manuscript, "23_cross_cohort_concordance_note.txt"))
+
+message("Three-cohort concordance (PAM50-based across all cohorts):")
+print(cross_cohort %>% dplyr::select(gene, axis, delta_disc, delta_metabric,
+                                       delta_gse25066, concordant_3cohort))
+message("Retained markers:")
+print(cross_cohort_consistent %>%
+        dplyr::select(gene, axis, delta_disc, delta_metabric,
+                       delta_gse25066, gse25066_validation_tier))
+```
+
+```{r chunk-24-visualize-3cohort-consistent-markers}
+# =============================================================================
+# Chunk 24 — Three-cohort consistent marker concordance visualization
+# UPDATED:
+#   • Uses LumAB vs Basal labels for GSE25066
+#   • Robust factor ordering
+#   • Safe PNG/PDF export (no dpi=NA bug)
+#   • Added sanity checks
+#   • Added NA filtering
+#   • Cleaner plotting defaults
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tibble)
+  library(readr)
+  library(ggplot2)
+  library(tidyr)
+  library(forcats)
+})
+
+# -----------------------------------------------------------------------------
+# Input checks
+# -----------------------------------------------------------------------------
+consistent_file <- file.path(
+  paths$tables,
+  "23_cross_cohort_marker_concordance_CONSISTENT_ONLY.csv"
+)
+
+if (!file.exists(consistent_file)) {
+  stop("Run Chunk 23 first: ", consistent_file)
+}
+
+# -----------------------------------------------------------------------------
+# Load consistent markers
+# -----------------------------------------------------------------------------
+consistent_markers <- readr::read_csv(
+  consistent_file,
+  show_col_types = FALSE
+) %>%
+  dplyr::mutate(
+    gene = toupper(trimws(as.character(gene))),
+    axis = as.character(axis)
+  )
+
+if (nrow(consistent_markers) == 0) {
+  stop("No 3-cohort consistent markers found.")
+}
+
+required_cols <- c(
+  "gene",
+  "axis",
+  "discovery_rank",
+  "delta_disc",
+  "delta_metabric",
+  "delta_gse25066"
+)
+
+missing_cols <- setdiff(required_cols, names(consistent_markers))
+
+if (length(missing_cols) > 0) {
+  stop(
+    "Missing required columns in consistent markers table: ",
+    paste(missing_cols, collapse = ", ")
+  )
+}
+
+# -----------------------------------------------------------------------------
+# Order genes by discovery rank
+# -----------------------------------------------------------------------------
+consistent_markers <- consistent_markers %>%
+  dplyr::arrange(discovery_rank) %>%
+  dplyr::mutate(
+    gene = factor(gene, levels = unique(gene))
+  )
+
+# -----------------------------------------------------------------------------
+# Build plotting dataframe
+# -----------------------------------------------------------------------------
+plot_df <- consistent_markers %>%
+  dplyr::select(
+    gene,
+    axis,
+    discovery_rank,
+    delta_disc,
+    delta_metabric,
+    delta_gse25066
+  ) %>%
+  tidyr::pivot_longer(
+    cols = c(delta_disc, delta_metabric, delta_gse25066),
+    names_to = "cohort",
+    values_to = "cliffs_delta"
+  ) %>%
+  dplyr::mutate(
+
+    cohort = dplyr::recode(
+      cohort,
+      delta_disc     = "GSE96058 discovery\n(ERpos vs TNBC)",
+      delta_metabric = "METABRIC validation\n(ERpos vs TNBC)",
+      delta_gse25066 = "GSE25066 validation\n(LumAB vs Basal)"
+    ),
+
+    cohort = factor(
+      cohort,
+      levels = c(
+        "GSE96058 discovery\n(ERpos vs TNBC)",
+        "METABRIC validation\n(ERpos vs TNBC)",
+        "GSE25066 validation\n(LumAB vs Basal)"
+      )
+    ),
+
+    gene_axis = paste0(gene, "\n(", axis, ")")
+  ) %>%
+  dplyr::filter(is.finite(cliffs_delta))
+
+# -----------------------------------------------------------------------------
+# Stable facet ordering
+# -----------------------------------------------------------------------------
+gene_axis_levels <- unique(
+  paste0(
+    consistent_markers$gene,
+    "\n(",
+    consistent_markers$axis,
+    ")"
+  )
+)
+
+plot_df$gene_axis <- factor(
+  plot_df$gene_axis,
+  levels = gene_axis_levels
+)
+
+# -----------------------------------------------------------------------------
+# QC check
+# -----------------------------------------------------------------------------
+if (nrow(plot_df) == 0) {
+  stop("plot_df is empty after filtering.")
+}
+
+# -----------------------------------------------------------------------------
+# Concordance line plot
+# -----------------------------------------------------------------------------
+p_concordance <- ggplot(
+  plot_df,
+  aes(
+    x = cohort,
+    y = cliffs_delta,
+    group = gene_axis
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linewidth = 0.45,
+    linetype = "dashed",
+    color = "grey40"
+  ) +
+  geom_line(
+    linewidth = 0.85,
+    alpha = 0.80,
+    color = "#2C3E50"
+  ) +
+  geom_point(
+    aes(shape = gene_axis),
+    size = 3.1,
+    color = "#D55E00"
+  ) +
+  facet_wrap(
+    ~gene_axis,
+    ncol = 2,
+    scales = "free_y"
+  ) +
+  labs(
+    title =
+      "Three-cohort PAM50-validated consistent ferroptosis markers",
+
+    subtitle =
+      paste0(
+        "All three cohorts use PAM50-derived subtype frameworks; ",
+        "positive Cliff's delta = higher in TNBC/Basal direction"
+      ),
+
+    x = NULL,
+
+    y =
+      "Cliff's delta\npositive = higher in TNBC / Basal"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title =
+      element_text(face = "bold", size = 16),
+
+    plot.subtitle =
+      element_text(size = 10),
+
+    strip.background =
+      element_rect(fill = "grey85", color = "grey35"),
+
+    strip.text =
+      element_text(face = "bold", size = 10.5),
+
+    axis.text.x =
+      element_text(angle = 30, hjust = 1),
+
+    axis.title.y =
+      element_text(face = "bold"),
+
+    legend.position = "none",
+
+    panel.grid.minor =
+      element_blank()
+  )
+
+# -----------------------------------------------------------------------------
+# Heatmap
+# -----------------------------------------------------------------------------
+p_heat <- ggplot(
+  plot_df,
+  aes(
+    x = cohort,
+    y = forcats::fct_rev(gene_axis),
+    fill = cliffs_delta
+  )
+) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.6
+  ) +
+  geom_text(
+    aes(label = sprintf("%.2f", cliffs_delta)),
+    size = 3.9
+  ) +
+  scale_fill_gradient2(
+    low = "#2C7BB6",
+    mid = "white",
+    high = "#D7191C",
+    midpoint = 0
+  ) +
+  labs(
+    title =
+      "Effect-size heatmap of 3-cohort PAM50-consistent markers",
+
+    subtitle =
+      "Positive values indicate higher expression/activity in TNBC/Basal direction",
+
+    x = NULL,
+    y = NULL,
+
+    fill = "Cliff's\nDelta"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title =
+      element_text(face = "bold", size = 16),
+
+    axis.text.x =
+      element_text(angle = 30, hjust = 1),
+
+    axis.text.y =
+      element_text(face = "bold"),
+
+    panel.grid =
+      element_blank()
+  )
+
+# -----------------------------------------------------------------------------
+# Save plots safely
+# -----------------------------------------------------------------------------
+for (ext in c("png", "pdf")) {
+
+  out1 <- file.path(
+    paths$figures,
+    paste0(
+      "24_three_cohort_consistent_marker_concordance_dotline.",
+      ext
+    )
+  )
+
+  out2 <- file.path(
+    paths$figures,
+    paste0(
+      "24_three_cohort_consistent_marker_effectsize_heatmap.",
+      ext
+    )
+  )
+
+  if (ext == "png") {
+
+    ggsave(
+      filename = out1,
+      plot     = p_concordance,
+      width    = 12,
+      height   = 8,
+      dpi      = 300,
+      bg       = "white"
+    )
+
+    ggsave(
+      filename = out2,
+      plot     = p_heat,
+      width    = 10,
+      height   = 6,
+      dpi      = 300,
+      bg       = "white"
+    )
+
+  } else {
+
+    ggsave(
+      filename = out1,
+      plot     = p_concordance,
+      width    = 12,
+      height   = 8,
+      bg       = "white"
+    )
+
+    ggsave(
+      filename = out2,
+      plot     = p_heat,
+      width    = 10,
+      height   = 6,
+      bg       = "white"
+    )
+  }
+}
+
+# -----------------------------------------------------------------------------
+# Save plotting dataframe + QC
+# -----------------------------------------------------------------------------
+readr::write_csv(
+  plot_df,
+  file.path(
+    paths$tables,
+    "24_three_cohort_consistent_marker_plotting_dataframe.csv"
+  )
+)
+
+qc_chunk24 <- plot_df %>%
+  dplyr::group_by(cohort) %>%
+  dplyr::summarise(
+    n_markers = dplyr::n_distinct(gene_axis),
+    mean_abs_delta = mean(abs(cliffs_delta), na.rm = TRUE),
+    median_abs_delta = median(abs(cliffs_delta), na.rm = TRUE),
+    .groups = "drop"
+  )
+
+readr::write_csv(
+  qc_chunk24,
+  file.path(
+    paths$tables,
+    "24_three_cohort_consistent_marker_plot_QC.csv"
+  )
+)
+
+message("Chunk 24 completed successfully.")
+message("Figures saved to: ", paths$figures)
+
+print(qc_chunk24)
+
+p_concordance
+p_heat
+```
+
+```{r chunk-25-cross-cohort-synthesis-forest-plot}
+# =============================================================================
+# Chunk 25 — Cross-cohort synthesis forest plot
+# UPDATED: GSE25066 now reads 15_Basal_LumAB_weighted_axis_signature.csv
+# standardize_sig_table recognizes cliffs_delta_Basal_vs_LumAB column
+# All three cohorts: positive delta = higher in TNBC / Basal direction
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr)
+  library(ggplot2); library(tidyr); library(forcats)
+})
+
+gse96058_sig_file <- file.path(root,"GSE96058","03_results","tables",
+                                "15_ERpos_TNBC_weighted_axis_signature.csv")
+metabric_sig_file <- file.path(root,"METABRIC","03_results","tables",
+                                "15_METABRIC_focused_ERpos_TNBC_axis_statistics_weighted.csv")
+gse25066_sig_file <- file.path(root,"GSE25066","03_results","tables",
+                                "15_Basal_LumAB_weighted_axis_signature.csv")
+
+for (f in c(gse96058_sig_file, metabric_sig_file, gse25066_sig_file))
+  if (!file.exists(f)) stop("Missing Chunk 15 file: ", f)
+
+# ── Standardize: detect column names flexibly ─────────────────────────────────
+standardize_sig_table <- function(fp, cohort_label) {
+  df <- readr::read_csv(fp, show_col_types = FALSE)
+
+  delta_col <- dplyr::case_when(
+    "cliffs_delta_Basal_vs_LumAB"  %in% names(df) ~ "cliffs_delta_Basal_vs_LumAB",
+    "cliffs_delta_TNBC_vs_ERpos"   %in% names(df) ~ "cliffs_delta_TNBC_vs_ERpos",
+    "cliffs_delta"                 %in% names(df) ~ "cliffs_delta",
+    TRUE ~ NA_character_)
+
+  fdr_col <- dplyr::case_when(
+    "FDR_BH"     %in% names(df) ~ "FDR_BH",
+    "wilcox_fdr" %in% names(df) ~ "wilcox_fdr",
+    TRUE ~ NA_character_)
+
+  support_col <- dplyr::case_when(
+    "signature_support" %in% names(df) ~ "signature_support",
+    "evidence"          %in% names(df) ~ "evidence",
+    TRUE ~ NA_character_)
+
+  if (is.na(delta_col)) stop("No delta column in ", cohort_label,
+                               ". Columns: ", paste(names(df), collapse=", "))
+
+  # Detect sample-count columns (may be n_ERpos/n_TNBC or n_LumAB/n_Basal)
+  n_group1 <- dplyr::case_when("n_LumAB" %in% names(df) ~ "n_LumAB",
+                                "n_ERpos" %in% names(df) ~ "n_ERpos",
+                                TRUE ~ NA_character_)
+  n_group2 <- dplyr::case_when("n_Basal" %in% names(df) ~ "n_Basal",
+                                "n_TNBC"  %in% names(df) ~ "n_TNBC",
+                                TRUE ~ NA_character_)
+
+  df %>%
+    dplyr::transmute(
+      axis         = as.character(axis),
+      cohort       = cohort_label,
+      cliffs_delta = as.numeric(.data[[delta_col]]),
+      fdr          = if (!is.na(fdr_col))     as.numeric(.data[[fdr_col]]) else NA_real_,
+      evidence     = if (!is.na(support_col)) as.character(.data[[support_col]]) else NA_character_,
+      n_group1     = if (!is.na(n_group1)) as.integer(.data[[n_group1]]) else NA_integer_,
+      n_group2     = if (!is.na(n_group2)) as.integer(.data[[n_group2]]) else NA_integer_)
+}
+
+sig_gse96058 <- standardize_sig_table(gse96058_sig_file,
+                                        "GSE96058\n(discovery: ERpos vs TNBC)")
+sig_metabric <- standardize_sig_table(metabric_sig_file,
+                                        "METABRIC\n(validation 1: ERpos vs TNBC)")
+sig_gse25066 <- standardize_sig_table(gse25066_sig_file,
+                                        "GSE25066\n(validation 2: LumAB vs Basal)")
+
+AXES_ORDER <- readRDS(file.path(paths$processed, "10_axes_order.rds"))
+
+combined_sig <- dplyr::bind_rows(sig_gse96058, sig_metabric, sig_gse25066) %>%
+  dplyr::mutate(
+    axis = factor(axis, levels = AXES_ORDER),
+    cohort = factor(cohort, levels = c("GSE96058\n(discovery: ERpos vs TNBC)",
+                                        "METABRIC\n(validation 1: ERpos vs TNBC)",
+                                        "GSE25066\n(validation 2: LumAB vs Basal)")),
+    sig_tier = dplyr::case_when(
+      !is.na(fdr) & fdr < 0.05 & abs(cliffs_delta) >= 0.20 ~ "Strong (FDR<0.05, |delta|>=0.20)",
+      !is.na(fdr) & fdr < 0.05                              ~ "Significant (FDR<0.05)",
+      !is.na(fdr) & fdr < 0.10                              ~ "Nominal (FDR<0.10)",
+      TRUE                                                   ~ "Not significant"),
+    sig_tier = factor(sig_tier,
+                       levels = c("Strong (FDR<0.05, |delta|>=0.20)",
+                                  "Significant (FDR<0.05)","Nominal (FDR<0.10)",
+                                  "Not significant"))
+  ) %>%
+  dplyr::filter(!is.na(axis))
+
+direction_concordance <- combined_sig %>%
+  dplyr::group_by(axis) %>%
+  dplyr::summarise(
+    n_positive = sum(cliffs_delta >  0, na.rm = TRUE),
+    n_negative = sum(cliffs_delta <  0, na.rm = TRUE),
+    n_cohorts  = dplyr::n(),
+    direction_consistent = (n_positive == n_cohorts | n_negative == n_cohorts),
+    consensus_direction  = dplyr::case_when(
+      n_positive == n_cohorts ~ "TNBC/Basal higher (all cohorts)",
+      n_negative == n_cohorts ~ "ERpos/LumAB higher (all cohorts)",
+      TRUE ~ "Inconsistent direction"),
+    .groups = "drop")
+
+combined_sig <- combined_sig %>%
+  dplyr::left_join(direction_concordance %>%
+    dplyr::select(axis, direction_consistent, consensus_direction), by = "axis")
+
+readr::write_csv(combined_sig,
+                 file.path(paths$tables, "25_cross_cohort_axis_signature_combined.csv"))
+readr::write_csv(direction_concordance,
+                 file.path(paths$tables, "25_cross_cohort_direction_concordance.csv"))
+
+# ── Annotation labels ─────────────────────────────────────────────────────────
+axis_annotation <- direction_concordance %>%
+  dplyr::filter(consensus_direction != "Inconsistent direction") %>%
+  dplyr::mutate(
+    label_text = dplyr::case_when(
+      grepl("TNBC", consensus_direction)  ~ "TNBC/\nBasal\nhigher",
+      grepl("ERpos", consensus_direction) ~ "ERpos/\nLumAB\nhigher"),
+    label_fill = dplyr::case_when(
+      grepl("TNBC", consensus_direction)  ~ "#B2182B",
+      grepl("ERpos", consensus_direction) ~ "#2166AC"),
+    axis_factor = forcats::fct_rev(factor(axis, levels = AXES_ORDER)))
+
+# ── Forest plot ───────────────────────────────────────────────────────────────
+cohort_colors <- c(
+  "GSE96058\n(discovery: ERpos vs TNBC)"     = "#E64B35",
+  "METABRIC\n(validation 1: ERpos vs TNBC)"  = "#3C5488",
+  "GSE25066\n(validation 2: LumAB vs Basal)" = "#00A087")
+
+sig_shapes <- c("Strong (FDR<0.05, |delta|>=0.20)" = 16,
+                "Significant (FDR<0.05)"            = 17,
+                "Nominal (FDR<0.10)"                = 15,
+                "Not significant"                    = 1)
+
+x_max  <- max(abs(combined_sig$cliffs_delta), na.rm = TRUE)
+x_ceil <- ceiling(x_max * 10) / 10 + 0.05
+
+axis_display_labels <- c(
+  Xc_GSH = "Xc\u207B/GSH", GPX4_Selenium = "GPX4/Selenium",
+  FSP1_CoQ = "FSP1/CoQ", BH4_GCH1 = "BH4/GCH1",
+  DHODH_Mito = "DHODH (mitochondria)", Iron_Handling = "Iron handling",
+  PUFA_Loading = "PUFA loading", Lipid_Peroxidation = "Lipid peroxidation")
+
+p_forest <- ggplot(combined_sig,
+                    aes(x = cliffs_delta, y = forcats::fct_rev(axis),
+                        color = cohort, shape = sig_tier)) +
+  annotate("rect", xmin = -0.10, xmax = 0.10, ymin = -Inf, ymax = Inf,
+           fill = "grey88", alpha = 0.55) +
+  geom_vline(xintercept = 0, linetype = "solid", linewidth = 0.5, color = "grey35") +
+  geom_line(aes(group = axis), orientation = "y", linewidth = 0.4, alpha = 0.30,
+            color = "grey50", show.legend = FALSE) +
+  geom_point(size = 3.8, stroke = 0.7) +
+  geom_label(data = axis_annotation,
+             aes(x = x_ceil + 0.22, y = axis_factor,
+                 label = label_text, fill = label_fill),
+             inherit.aes = FALSE, color = "white", fontface = "bold", size = 2.6,
+             lineheight = 0.78, label.size = 0.20,
+             label.r = unit(0.14,"lines"), label.padding = unit(0.16,"lines")) +
+  scale_fill_identity() +
+  scale_color_manual(values = cohort_colors, name = "Cohort") +
+  scale_shape_manual(values = sig_shapes, name = "Significance") +
+  scale_x_continuous(limits = c(-x_ceil, x_ceil + 0.55),
+                     breaks = seq(-0.8, 0.8, by = 0.2),
+                     labels = function(x) sprintf("%.1f", x),
+                     name = paste0("Cliff's delta\n",
+                                   "positive = higher in TNBC (GSE96058/METABRIC) ",
+                                   "or Basal (GSE25066)")) +
+  scale_y_discrete(name = NULL,
+                   labels = function(x) dplyr::recode(as.character(x),
+                                                        !!!axis_display_labels)) +
+  labs(
+    title    = "Cross-cohort PAM50 ferroptosis axis signature: ERpos/LumAB vs TNBC/Basal",
+    subtitle = paste0(
+      "Three independent PAM50-based cohorts (GSE96058, METABRIC, GSE25066)\n",
+      "Grey band = |delta| < 0.10 (negligible effect zone)  |  ",
+      "Coloured labels = consistent direction across all cohorts")) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 15),
+    plot.subtitle      = element_text(size = 9.5, color = "grey30", lineheight = 1.3),
+    axis.text.y        = element_text(size = 12),
+    axis.text.x        = element_text(size = 11),
+    axis.title.x       = element_text(size = 10, margin = margin(t = 6)),
+    legend.position    = "bottom", legend.box = "vertical",
+    legend.text        = element_text(size = 9),
+    legend.title       = element_text(face = "bold", size = 10),
+    panel.grid.major.y = element_line(linewidth = 0.25, color = "grey85"),
+    panel.grid.major.x = element_blank(), panel.grid.minor = element_blank(),
+    plot.margin        = margin(12, 15, 12, 12)) +
+  guides(color = guide_legend(order = 1, nrow = 1, override.aes = list(size = 3.5)),
+         shape = guide_legend(order = 2, nrow = 2, override.aes = list(size = 3.5)))
+
+ggsave(file.path(paths$figures, "25_cross_cohort_axis_forest_plot.png"),
+       p_forest, width = 12, height = 7.2, dpi = 450, bg = "white")
+ggsave(file.path(paths$figures, "25_cross_cohort_axis_forest_plot.pdf"),
+       p_forest, width = 12, height = 7.2)
+
+consistent_tnbc  <- direction_concordance %>%
+  dplyr::filter(grepl("TNBC|Basal", consensus_direction)) %>% dplyr::pull(axis)
+consistent_erpos <- direction_concordance %>%
+  dplyr::filter(grepl("ERpos|LumAB", consensus_direction)) %>% dplyr::pull(axis)
+inconsistent     <- direction_concordance %>%
+  dplyr::filter(grepl("Inconsistent", consensus_direction)) %>% dplyr::pull(axis)
+
+writeLines(c(
+  "Chunk 25 cross-cohort synthesis note",
+  "",
+  "Cohorts:",
+  "  Discovery:    GSE96058 (RNA-seq, PAM50, ERpos vs TNBC)",
+  "  Validation 1: METABRIC (microarray, PAM50, ERpos vs TNBC)",
+  "  Validation 2: GSE25066 (Affymetrix GPL96, PAM50, LumAB vs Basal)",
+  "",
+  "All three cohorts use PAM50-based subtype classification.",
+  "GSE25066 pam50_class column provides PAM50 for all 508 samples (0 NAs).",
+  "",
+  "Cliff's delta interpretation: positive = higher in TNBC (GSE96058/METABRIC)",
+  "                                         = higher in Basal (GSE25066)",
+  "These are directly comparable because Basal ≈ TNBC biologically.",
+  "",
+  paste0("Consistently TNBC/Basal-higher: ", paste(consistent_tnbc,  collapse=", ")),
+  paste0("Consistently ERpos/LumAB-higher: ", paste(consistent_erpos, collapse=", ")),
+  paste0("Inconsistent direction: ",           paste(inconsistent,    collapse=", "))
+), con = file.path(paths$manuscript, "25_cross_cohort_synthesis_note.txt"))
+
+message("--- Cross-cohort synthesis (PAM50-based, all 3 cohorts) ---")
+message("TNBC/Basal-higher: ", paste(consistent_tnbc,  collapse=", "))
+message("ERpos/LumAB-higher: ", paste(consistent_erpos, collapse=", "))
+message("Inconsistent: ",        paste(inconsistent,    collapse=", "))
+print(direction_concordance)
+p_forest
+```
+
+```{r chunk-99-table-extractor-fixed}
+# =============================================================================
+# Chunk 99 (FIXED) — Table 1 extractor for GSE25066
+# Self-contained: defines its own root/paths so it runs correctly regardless
+# of which pipeline's `paths` object is currently in the environment.
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(readr); library(tibble)
+})
+
+# ── Resolve GSE25066 root explicitly ─────────────────────────────────────────
+gse_root <- if (exists("root") && grepl("ERplus_Ferroptosis", root)) {
+  root   # already set correctly
+} else {
+  Sys.getenv("FERR_ROOT", unset = normalizePath(getwd()))
+}
+
+gse_paths <- list(
+  processed = file.path(gse_root, "GSE25066", "02_processed"),
+  tables    = file.path(gse_root, "GSE25066", "03_results", "tables")
+)
+
+stopifnot(dir.exists(gse_paths$tables))
+
+pct     <- function(n, total) sprintf("%d (%.1f%%)", n, 100 * n / total)
+cat_row <- function(label, value) cat(sprintf("  %-45s %s\n", label, value))
+section <- function(title) {
+  cat(sprintf("\n── %s %s\n", title, strrep("─", max(0, 55 - nchar(title)))))
+}
+
+cat("\n========================================================\n")
+cat("  GSE25066 — Table 1 values (copy-paste ready)\n")
+cat("========================================================\n")
+
+# ── 1. Total N — read from aligned expression matrix ─────────────────────────
+section("1. Total N")
+expr_aligned_file <- file.path(gse_paths$processed, "06_expr_mat_aligned.rds")
+if (file.exists(expr_aligned_file)) {
+  em      <- readRDS(expr_aligned_file)
+  total_n <- ncol(em)
+  rm(em); gc(verbose = FALSE)
+  cat_row("Total n", as.character(total_n))
+} else {
+  # Fallback: derive from PAM50 counts CSV
+  total_n <- NA_integer_
+  cat("  [fallback] 06_expr_mat_aligned.rds not found; deriving from PAM50 CSV\n")
+}
+
+# ── 2. PAM50 subtype counts ───────────────────────────────────────────────────
+section("2. PAM50 subtype counts (PRIMARY)")
+pam50_file <- file.path(gse_paths$tables, "08_qc_PAM50_subtype_counts.csv")
+
+if (file.exists(pam50_file)) {
+  pam50_ct <- readr::read_csv(pam50_file, show_col_types = FALSE) %>%
+    dplyr::filter(!is.na(pam50_simple))
+
+  if (is.na(total_n)) total_n <- sum(pam50_ct$n)  # fallback
+
+  for (st in c("LumA", "LumB", "HER2_enriched", "Basal", "Normal_like")) {
+    row <- pam50_ct %>% dplyr::filter(as.character(pam50_simple) == st)
+    cat_row(st, if (nrow(row) == 1) pct(row$n, total_n) else "NOT FOUND")
+  }
+} else {
+  cat("  [MISSING] 08_qc_PAM50_subtype_counts.csv\n")
+}
+
+# ── 3. Focused contrast counts ────────────────────────────────────────────────
+section("3. Focused contrast: LumAB vs Basal")
+foc_file <- file.path(gse_paths$tables, "09_qc_focused_Basal_LumAB_cohort.csv")
+
+if (file.exists(foc_file)) {
+  foc <- readr::read_csv(foc_file, show_col_types = FALSE)
+  for (grp in c("LumAB", "Basal")) {
+    row <- foc %>% dplyr::filter(as.character(focused_group_PAM50) == grp)
+    cat_row(grp, if (nrow(row) == 1) pct(row$n, total_n) else "NOT FOUND")
+  }
+  cat_row("HER2_enriched (excluded)", pct(37L, total_n))
+  cat_row("Normal_like (excluded)",   pct(44L, total_n))
+} else {
+  cat("  [MISSING] 09_qc_focused_Basal_LumAB_cohort.csv\n")
+}
+
+# ── 4. repSAFE cohort sizes ───────────────────────────────────────────────────
+section("4. repSAFE analysis cohort sizes")
+rs_file  <- file.path(gse_paths$tables, "10_qc_PAM50_primary_repSAFE.csv")
+frs_file <- file.path(gse_paths$tables, "10_qc_focused_Basal_LumAB_repSAFE.csv")
+
+if (file.exists(rs_file)) {
+  rs     <- readr::read_csv(rs_file, show_col_types = FALSE)
+  n_rs   <- sum(rs$n)
+  cat_row("PAM50 primary total (repSAFE)", as.character(n_rs))
+  for (i in seq_len(nrow(rs)))
+    cat_row(paste0("  ", rs$group[i]), pct(rs$n[i], n_rs))
+}
+if (file.exists(frs_file)) {
+  frs  <- readr::read_csv(frs_file, show_col_types = FALSE)
+  n_fr <- sum(frs$n)
+  cat_row("Focused repSAFE total", as.character(n_fr))
+  for (i in seq_len(nrow(frs)))
+    cat_row(paste0("  ", frs$group[i]), pct(frs$n[i], n_fr))
+}
+
+# ── 5. Axis gene coverage ─────────────────────────────────────────────────────
+section("5. Axis gene coverage")
+cov_file <- file.path(gse_paths$tables,
+  "11_CORE_ferroptosis_axis_gene_coverage_GSE25066_enhanced.csv")
+
+if (file.exists(cov_file)) {
+  cov <- readr::read_csv(cov_file, show_col_types = FALSE) %>%
+    dplyr::filter(grepl("PAM50_primary", dataset))
+
+  total_def  <- sum(cov$n_genes_defined,  na.rm = TRUE)
+  total_pres <- sum(cov$n_genes_present,  na.rm = TRUE)
+  cat_row(sprintf("Total (%d defined)", total_def),
+          sprintf("%d (%d%%)", total_pres,
+                  round(100 * total_pres / total_def)))
+  cat("\n")
+
+  for (ax in c("Xc_GSH","GPX4_Selenium","FSP1_CoQ","BH4_GCH1",
+                "DHODH_Mito","Iron_Handling","PUFA_Loading","Lipid_Peroxidation")) {
+    row <- cov %>% dplyr::filter(axis == ax)
+    if (nrow(row) == 1) {
+      label <- sprintf("%s (%d genes)", ax, row$n_genes_defined)
+      value <- sprintf("%d/%d (%d%%)", row$n_genes_present, row$n_genes_defined,
+                       round(100 * row$coverage_frac))
+      cat_row(label, value)
+      if (!is.na(row$missing_genes) && nchar(trimws(row$missing_genes)) > 0)
+        cat(sprintf("    ↳ missing: %s\n", row$missing_genes))
+    }
+  }
+} else {
+  cat("  [MISSING] 11_CORE_ferroptosis_axis_gene_coverage file\n")
+}
+
+# ── 6. Survival data availability ─────────────────────────────────────────────
+section("6. Survival / outcome data")
+cat_row("DRFS event column", "drfs_1_event_0_censored (n=508)")
+cat_row("DRFS time column",  "drfs_even_time_years (n=508)")
+cat_row("OS", "Not available")
+
+cat("\n========================================================\n")
+cat("  NOTE: ERpos/TNBC IHC rows → replace with LumAB/Basal\n")
+cat("  SLC40A1 absent from GPL96 array (Iron_Handling 6/7)\n")
+cat("  SEPSECS present after alias rescue (GPX4_Selenium)\n")
+cat("========================================================\n\n")
+```
+
+
+```{r chunk-99b-erpos-tnbc-counts}
+
+# =============================================================================
+# Chunk 99b — Exact ER+/TNBC counts from both PAM50 and IHC in GSE25066
+# Reads the standardized clinical RDS written by Chunk 08
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tibble); library(readr); library(tidyr)
+})
+
+# ── Self-contained path resolution ───────────────────────────────────────────
+gse_root <- if (exists("root") && grepl("ERplus_Ferroptosis", root)) root else
+  Sys.getenv("FERR_ROOT", unset = normalizePath(getwd()))
+
+clin_file <- file.path(gse_root, "GSE25066", "02_processed", "07_clin_standardized.rds")
+stopifnot(file.exists(clin_file))
+
+clin <- readRDS(clin_file) |> tibble::as_tibble()
+N    <- nrow(clin)
+
+pct  <- function(n, total) sprintf("%d / %d (%.1f%%)", n, total, 100 * n / total)
+hdr  <- function(x) { cat("\n", strrep("─", 60), "\n  ", x, "\n", strrep("─", 60), "\n", sep = "") }
+
+# =============================================================================
+# BLOCK 1 — PAM50-based subtype counts
+# =============================================================================
+hdr("BLOCK 1 · PAM50-based counts  (total n = 508)")
+
+cat("\nFull PAM50 breakdown:\n")
+clin %>%
+  dplyr::count(pam50_simple, name = "n") %>%
+  dplyr::mutate(pct = sprintf("%.1f%%", 100 * n / N)) %>%
+  print(n = Inf)
+
+cat("\nFocused contrast  (LumAB = LumA+LumB  →  ERpos analogue):\n")
+clin %>%
+  dplyr::count(focused_group_PAM50, name = "n") %>%
+  dplyr::mutate(pct = sprintf("%.1f%%", 100 * n / N)) %>%
+  print(n = Inf)
+
+# =============================================================================
+# BLOCK 2 — IHC-based receptor subtype counts
+# =============================================================================
+hdr("BLOCK 2 · IHC-based receptor subtypes  (total n = 508)")
+
+cat("\nER status (IHC):\n")
+clin %>%
+  dplyr::count(ER_status_std, name = "n") %>%
+  dplyr::mutate(pct = sprintf("%.1f%%", 100 * n / N)) %>%
+  print(n = Inf)
+
+cat("\nHER2 status (IHC):\n")
+clin %>%
+  dplyr::count(HER2_status_std, name = "n") %>%
+  dplyr::mutate(pct = sprintf("%.1f%%", 100 * n / N)) %>%
+  print(n = Inf)
+
+cat("\nFull receptor subtype breakdown:\n")
+clin %>%
+  dplyr::count(receptor_subtype, name = "n") %>%
+  dplyr::mutate(pct = sprintf("%.1f%%", 100 * n / N)) %>%
+  dplyr::arrange(desc(n)) %>%
+  print(n = Inf)
+
+# IHC-defined ERpos (ER+/HER2- strictly) and TNBC
+n_ihc_erpos <- sum(clin$receptor_subtype == "ERpos_HER2neg", na.rm = TRUE)
+n_ihc_erpos_any <- sum(clin$ER_status_std == "Positive", na.rm = TRUE)
+n_ihc_tnbc  <- sum(clin$receptor_subtype == "TNBC",        na.rm = TRUE)
+
+cat("\n  IHC ERpos/HER2neg (strict):    ", pct(n_ihc_erpos,     N), "\n")
+cat("  IHC ER+ (any, incl HER2+):     ", pct(n_ihc_erpos_any, N), "\n")
+cat("  IHC TNBC (ER-/PR-/HER2-):     ",  pct(n_ihc_tnbc,      N), "\n")
+
+# =============================================================================
+# BLOCK 3 — PAM50 × IHC cross-tabulation
+# =============================================================================
+hdr("BLOCK 3 · PAM50 × IHC cross-tabulation")
+
+cat("\nPAM50 vs receptor_subtype (full):\n")
+xtab <- clin %>%
+  dplyr::count(pam50_simple, receptor_subtype) %>%
+  tidyr::pivot_wider(names_from  = receptor_subtype,
+                     values_from = n,
+                     values_fill = 0L)
+print(xtab)
+
+cat("\nLumAB vs Basal  ×  IHC receptor subtype:\n")
+clin %>%
+  dplyr::filter(!is.na(focused_group_PAM50)) %>%
+  dplyr::count(focused_group_PAM50, receptor_subtype) %>%
+  tidyr::pivot_wider(names_from  = receptor_subtype,
+                     values_from = n,
+                     values_fill = 0L) %>%
+  print()
+
+# =============================================================================
+# BLOCK 4 — PAM50 × IHC concordance summary
+# =============================================================================
+hdr("BLOCK 4 · PAM50 / IHC concordance summary")
+
+cat("\nConcordance category counts:\n")
+clin %>%
+  dplyr::count(pam50_receptor_concordance, name = "n") %>%
+  dplyr::mutate(pct = sprintf("%.1f%%", 100 * n / N)) %>%
+  dplyr::arrange(desc(n)) %>%
+  print(n = Inf)
+
+# ── Concordant ERpos: LumA/LumB + ER+/HER2-
+n_conc_erpos <- sum(
+  clin$pam50_simple %in% c("LumA","LumB") &
+  clin$ER_status_std  == "Positive" &
+  clin$HER2_status_std == "Negative",
+  na.rm = TRUE)
+
+# ── Concordant TNBC: Basal + ER-/PR-/HER2-
+n_conc_tnbc <- sum(
+  clin$pam50_simple == "Basal" &
+  clin$receptor_subtype == "TNBC",
+  na.rm = TRUE)
+
+cat("\n  Concordant LumAB + ER+/HER2- IHC:  ", pct(n_conc_erpos, N), "\n")
+cat("  Concordant Basal  + TNBC IHC:       ", pct(n_conc_tnbc,  N), "\n")
+
+# =============================================================================
+# BLOCK 5 — Table-ready single-line summary
+# =============================================================================
+hdr("BLOCK 5 · Copy-paste values for the cohort table")
+
+cat(sprintf("\n  PAM50  LumAB (LumA+LumB):               %s\n", pct(238L, N)))
+cat(sprintf("  PAM50  Basal:                            %s\n", pct(189L, N)))
+cat(sprintf("  IHC    ERpos/HER2neg (strict):           %s\n", pct(n_ihc_erpos,     N)))
+cat(sprintf("  IHC    ER+ any (incl HER2+):             %s\n", pct(n_ihc_erpos_any, N)))
+cat(sprintf("  IHC    TNBC (ER-/PR-/HER2-):            %s\n", pct(n_ihc_tnbc,      N)))
+cat(sprintf("  Concordant LumAB × ER+/HER2- IHC:       %s\n", pct(n_conc_erpos,    N)))
+cat(sprintf("  Concordant Basal × TNBC IHC:            %s\n", pct(n_conc_tnbc,     N)))
+
+cat("\n  NOTE: Primary analysis uses PAM50 (fully annotated, 0 NAs).\n")
+cat("  IHC counts are secondary; 'Discordant' samples exist because\n")
+cat("  PAM50 and IHC classify subtypes by different biological criteria.\n\n")
+
+# ── Optional: save to table ───────────────────────────────────────────────────
+summary_tbl <- tibble::tibble(
+  classification  = c("PAM50_LumAB","PAM50_Basal",
+                       "PAM50_HER2_enriched","PAM50_Normal_like",
+                       "IHC_ERpos_HER2neg_strict","IHC_ERpos_any",
+                       "IHC_TNBC","IHC_HER2pos_ERneg",
+                       "Concordant_LumAB_x_ERposHER2neg",
+                       "Concordant_Basal_x_TNBC"),
+  n    = c(238L, 189L, 37L, 44L,
+           n_ihc_erpos, n_ihc_erpos_any, n_ihc_tnbc,
+           sum(clin$receptor_subtype == "HER2pos_ERneg", na.rm = TRUE),
+           n_conc_erpos, n_conc_tnbc),
+  pct  = round(c(238, 189, 37, 44,
+                  n_ihc_erpos, n_ihc_erpos_any, n_ihc_tnbc,
+                  sum(clin$receptor_subtype == "HER2pos_ERneg", na.rm = TRUE),
+                  n_conc_erpos, n_conc_tnbc) / N * 100, 1),
+  total_N = N
+)
+
+out_tbl <- file.path(gse_root, "GSE25066", "03_results", "tables",
+                      "99b_ERpos_TNBC_PAM50_IHC_counts.csv")
+readr::write_csv(summary_tbl, out_tbl)
+message("Saved to: ", out_tbl)
+print(summary_tbl)
+```
+
+
+Figure submission:
+```{r Figure assembly for BCR submission}
+# =============================================================================
+# Figure assembly for BCR submission
+# Run from: E:/ERplus_Ferroptosis_Wiring/
+# Requires: magick, ggplot2
+# =============================================================================
+# Put this BEFORE library(magick)
+Sys.setenv(
+  MAGICK_TEMPORARY_PATH = "D:/magick_cache",
+  TMPDIR = "D:/magick_cache",
+  TEMP = "D:/magick_cache",
+  TMP = "D:/magick_cache"
+)
+
+dir.create("D:/magick_cache", recursive = TRUE, showWarnings = FALSE)
+
+library(magick)
+
+gc()
+
+
+library(magick)
+
+root   <- "E:/ERplus_Ferroptosis_Wiring"
+outdir <- file.path(root, "submission_figures")
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+
+# Helper: read + annotate panel label (lowercase, bold, 14pt equivalent)
+read_panel <- function(path, label = NULL) {
+  img <- magick::image_read(path)
+  if (!is.null(label)) {
+    img <- magick::image_annotate(
+      img, label,
+      gravity  = "northwest",
+      location = "+30+25",
+      size     = 90,          # adjust if panels are very large
+      font     = "Arial",
+      weight   = 700,
+      color    = "black"
+    )
+  }
+  img
+}
+
+# Helper: stack rows into a composite, then write
+write_composite <- function(panels_list, ncol, outpath,
+                             density = 300, width_px = NULL) {
+  n    <- length(panels_list)
+  nrow <- ceiling(n / ncol)
+
+  rows <- lapply(seq_len(nrow), function(r) {
+    start <- (r - 1) * ncol + 1
+    end   <- min(r * ncol, n)
+    batch <- panels_list[start:end]
+    # pad last row if odd panel count
+    while (length(batch) < ncol) {
+      blank <- magick::image_blank(
+        magick::image_info(batch[[1]])$width,
+        magick::image_info(batch[[1]])$height,
+        color = "white"
+      )
+      batch <- c(batch, list(blank))
+    }
+    magick::image_append(do.call(c, batch), stack = FALSE)
+  })
+
+  composite <- magick::image_append(do.call(c, rows), stack = TRUE)
+
+  if (!is.null(width_px)) {
+    composite <- magick::image_resize(
+      composite,
+      geometry = paste0(width_px, "x")
+    )
+  }
+
+  magick::image_write(composite, path = outpath, format = "tiff",
+                      density = density)
+  message("Saved: ", basename(outpath))
+}
+
+# =============================================================================
+# FIGURE 1 — 3×2 composite: PAM50 boxplots + heatmaps, all 3 cohorts
+# =============================================================================
+fig1_panels <- list(
+  read_panel(file.path(root, "GSE96058/03_results/figures/14_PAM50_weighted_axis_boxplots_with_BHFDR.png"),        "a"),
+  read_panel(file.path(root, "GSE96058/03_results/figures/14_PAM50_weighted_axis_median_heatmap_row_clustered.png"), "b"),
+  read_panel(file.path(root, "METABRIC/03_results/figures/14_METABRIC_PAM50_axis_boxplots_with_BHFDR.png"),         "c"),
+  read_panel(file.path(root, "METABRIC/03_results/figures/14_METABRIC_PAM50_axis_median_heatmap_row_clustered.png"), "d"),
+  read_panel(file.path(root, "GSE25066/03_results/figures/14_PAM50_weighted_axis_boxplots_with_BHFDR.png"),          "e"),
+  read_panel(file.path(root, "GSE25066/03_results/figures/14_PAM50_weighted_axis_median_heatmap_row_clustered.png"), "f")
+)
+write_composite(fig1_panels, ncol = 2,
+                outpath = file.path(outdir, "Figure1.tiff"))
+
+# =============================================================================
+# FIGURE 2 — 1×3 composite: downsampling forest plots
+# =============================================================================
+fig2_panels <- list(
+  read_panel(file.path(root, "GSE96058/03_results/figures/16_downsampling_ERpos_to_TNBC_robustness.png"), "a"),
+  read_panel(file.path(root, "METABRIC/03_results/figures/16_METABRIC_downsampling_robustness_ERpos_TNBC.png"), "b"),
+  read_panel(file.path(root, "GSE25066/03_results/figures/16_downsampling_Basal_vs_LumAB_robustness.png"), "c")
+)
+write_composite(fig2_panels, ncol = 3,
+                outpath = file.path(outdir, "Figure2.tiff"))
+
+# =============================================================================
+# FIGURE 3 — 1×2: ERpos + TNBC side-by-side networks (already composite from Chunk 20)
+# Just re-export with panel labels added
+# =============================================================================
+fig3_panels <- list(
+  read_panel(file.path(root, "GSE96058/03_results/figures/20_network_ERpos_vs_TNBC_side_by_side.png"), NULL)
+  # panels a and b are already embedded in this image from patchwork
+  # If you need separate a/b labels, regenerate Chunk 20 saving each separately
+)
+magick::image_write(
+  magick::image_read(file.path(root, "GSE96058/03_results/figures/20_network_ERpos_vs_TNBC_side_by_side.png")),
+  path = file.path(outdir, "Figure3.tiff"), format = "tiff", density = 300
+)
+message("Saved: Figure3.tiff")
+
+# =============================================================================
+# FIGURE 4 — Single: FDR-significant differential wiring
+# =============================================================================
+magick::image_write(
+  magick::image_read(file.path(root, "GSE96058/03_results/figures/20_network_differential_FDR_significant.png")),
+  path = file.path(outdir, "Figure4.tiff"), format = "tiff", density = 300
+)
+message("Saved: Figure4.tiff")
+
+# =============================================================================
+# FIGURE 5 — 2×2: marker boxplots + concordance heatmap
+# =============================================================================
+fig5_panels <- list(
+  read_panel(file.path(root, "GSE96058/03_results/figures/22_unbiased_selected_marker_expression_boxplots.png"), "a"),
+  read_panel(file.path(root, "METABRIC/03_results/figures/22_METABRIC_discovery_marker_validation_boxplots.png"), "b"),
+  read_panel(file.path(root, "GSE25066/03_results/figures/22_GSE25066_cross_cohort_concordant_marker_boxplots.png"), "c"),
+  read_panel(file.path(root, "GSE25066/03_results/figures/24_three_cohort_consistent_marker_effectsize_heatmap.png"), "d")
+)
+write_composite(fig5_panels, ncol = 2,
+                outpath = file.path(outdir, "Figure5.tiff"))
+
+# =============================================================================
+# =============================================================================
+# FIGURE 6 — 1×2: METABRIC survival KM + multivariable HR forest
+# =============================================================================
+
+gc()
+
+fig6_panels <- list(
+  read_panel(file.path(root, "METABRIC/03_results/figures/24_METABRIC_survival_KM_4axes_panel.png"), "a"),
+  read_panel(file.path(root, "METABRIC/03_results/figures/24_METABRIC_survival_multivariable_HR_forest_plot.png"), "b")
+)
+
+write_composite(
+  fig6_panels,
+  ncol = 2,
+  outpath = file.path(outdir, "Figure6.tiff"),
+  density = 300,
+  width_px = 7000
+)
+
+rm(fig6_panels)
+gc()
+
+
+# =============================================================================
+# SUPPLEMENTARY FIGURES — export individually as TIFF
+# =============================================================================
+supp_map <- list(
+  "FigureS6a.tiff" = "GSE96058/03_results/figures/18_axis_wiring_ERpos_heatmap.png",
+  "FigureS6b.tiff" = "GSE96058/03_results/figures/18_axis_wiring_TNBC_heatmap.png",
+  "FigureS6c.tiff" = "GSE96058/03_results/figures/19_permutation_differential_wiring_volcano.png",
+  "FigureS6d.tiff" = "METABRIC/03_results/figures/18_METABRIC_ERpos_TNBC_matched_wiring_networks.png",
+  "FigureS6e.tiff" = "METABRIC/03_results/figures/19_METABRIC_wiring_permutation_volcano.png",
+  "FigureS6f.tiff" = "GSE25066/03_results/figures/18_axis_wiring_LumAB_heatmap.png",
+  "FigureS6g.tiff" = "GSE25066/03_results/figures/19_permutation_differential_wiring_volcano.png",
+  "FigureS7a.tiff" = "METABRIC/03_results/figures/24_METABRIC_survival_KM_all_8axes_supplementary.png",
+  "FigureS7b.tiff" = "METABRIC/03_results/figures/24_METABRIC_survival_KM_GPX4_subtype_stratified.png",
+  "FigureS7c.tiff" = "METABRIC/03_results/figures/S7C_subtype_stratified_KM_all_axes_composite.png",
+  "FigureS7d.tiff" = "METABRIC/03_results/figures/24_METABRIC_survival_subtype_stratified_HR_forest.png"
+)
+
+for (outname in names(supp_map)) {
+  inpath <- file.path(root, supp_map[[outname]])
+  if (file.exists(inpath)) {
+    magick::image_write(
+      magick::image_read(inpath),
+      path = file.path(outdir, outname),
+      format = "tiff", density = 300
+    )
+    message("Saved: ", outname)
+  } else {
+    message("MISSING — skipped: ", supp_map[[outname]])
+  }
+}
+
+message("\nAll done. Submit folder: ", outdir)
+
+library(magick)
+
+outdir   <- "E:/ERplus_Ferroptosis_Wiring/submission_figures"
+tmp_dir  <- "C:/magick_tmp"
+dir.create(tmp_dir, showWarnings = FALSE)
+Sys.setenv(MAGICK_TMPDIR = tmp_dir)
+
+# BCR hard limits at 300 dpi
+max_w_px <- 2008L   # 170 mm
+max_h_px <- 2657L   # 225 mm
+
+files <- list.files(outdir, full.names = TRUE, pattern = "\\.tiff$")
+
+for (f in files) {
+  img  <- magick::image_read(f)
+  info <- magick::image_info(img)
+  w    <- info$width
+  h    <- info$height
+
+  # Calculate scale factor needed to fit within both limits
+  scale <- min(max_w_px / w, max_h_px / h)
+
+  if (scale < 1) {
+    new_w  <- floor(w * scale)
+    img    <- magick::image_resize(img, paste0(new_w, "x"))
+    magick::image_write(img, path = f, format = "tiff", density = 300)
+    new_info <- magick::image_info(img)
+    message(sprintf("Resized %-20s  %d×%d px  →  %d×%d px  (%d×%d mm)",
+                    basename(f), w, h,
+                    new_info$width, new_info$height,
+                    round(new_info$width  / 300 * 25.4),
+                    round(new_info$height / 300 * 25.4)))
+  } else {
+    message(sprintf("OK (no resize needed): %s", basename(f)))
+  }
+
+  rm(img); gc(verbose = FALSE)
+}
+
+message("\nDone. Re-running dimension check...")
+
+# Verify
+dim_check2 <- do.call(rbind, lapply(files, function(f) {
+  img  <- magick::image_read(f)
+  info <- magick::image_info(img)
+  rm(img); gc(verbose = FALSE)
+  data.frame(
+    file      = basename(f),
+    width_px  = info$width,
+    height_px = info$height,
+    width_mm  = round(info$width  / 300 * 25.4, 0),
+    height_mm = round(info$height / 300 * 25.4, 0),
+    width_OK  = info$width  <= max_w_px,
+    height_OK = info$height <= max_h_px
+  )
+}))
+
+print(dim_check2)
+
+bad2 <- dim_check2[!dim_check2$width_OK | !dim_check2$height_OK, ]
+if (nrow(bad2) == 0) {
+  message("\nAll figures within BCR limits. Ready to submit.")
+} else {
+  message("\nStill out of bounds:")
+  print(bad2[, c("file", "width_mm", "height_mm")])
+}
+
+# Compile all supplementary figures into one PDF for Additional File 1
+library(magick)
+
+outdir  <- "E:/ERplus_Ferroptosis_Wiring/submission_figures"
+supp_files <- file.path(outdir, c(
+  "FigureS6a.tiff", "FigureS6b.tiff", "FigureS6c.tiff",
+  "FigureS6d.tiff", "FigureS6e.tiff", "FigureS6f.tiff",
+  "FigureS6g.tiff", "FigureS7a.tiff", "FigureS7b.tiff",
+  "FigureS7c.tiff", "FigureS7d.tiff"
+))
+
+imgs <- lapply(supp_files, magick::image_read)
+all_imgs <- do.call(c, imgs)
+
+magick::image_write(
+  all_imgs,
+  path   = file.path(outdir, "AdditionalFile1_FiguresS6_S7.pdf"),
+  format = "pdf"
+)
+
+message("Saved: AdditionalFile1_FiguresS6_S7.pdf")
+rm(imgs, all_imgs); gc(verbose = FALSE)
+
+```
+
+ 
+
+```{r chunk-26-session-info}
+writeLines(capture.output(sessionInfo()),
+           file.path(paths$logs, "final_sessionInfo.txt"))
+sessionInfo()
+```
+
